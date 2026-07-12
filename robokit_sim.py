@@ -370,6 +370,24 @@ class SimRobot:
             self.task_status = rnc.TASK_FAILED
             self.log("[sim] goto rejected: emergency stop active")
             return {"ret_code": 0}
+        if "freeGo" in data:
+            # free navigation: drive straight to a world coordinate, ignoring
+            # the path graph (3051 freeGo body)
+            fg = data["freeGo"]
+            self._speed = data.get("max_speed") or self.speed
+            x0, y0 = self._pos_now()
+            x1, y1 = float(fg.get("x", x0)), float(fg.get("y", y0))
+            t0 = time.monotonic()
+            self._seg = (x0, y0, x1, y1, t0,
+                         t0 + math.hypot(x1 - x0, y1 - y0)
+                         / max(self._speed, 1e-6))
+            self._route = []
+            self.target = None
+            self._dwell = {}
+            self._dwell_until = None
+            self.task_status = rnc.TASK_RUNNING
+            self.log("[sim] freeGo -> (%.2f, %.2f)" % (x1, y1))
+            return {"ret_code": 0}
         target = data.get("id")
         if target not in self.stations:
             self.task_status = rnc.TASK_FAILED

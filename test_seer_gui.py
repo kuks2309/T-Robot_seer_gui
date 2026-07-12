@@ -6,6 +6,7 @@ import math
 import os
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -907,8 +908,11 @@ class MapEditIntegrationTest(unittest.TestCase):
         self.tab.on_node_selected("LM2")
         self.assertFalse(self.tab.node_fields["x"].isReadOnly())
         self.assertTrue(self.tab.node_type.isEnabled())
-        # leaving edit mode locks the inputs (view-only)
-        self.tab.edit_mode.setChecked(False)
+        # leaving edit mode locks the inputs (view-only); the dirty edit added
+        # above triggers a save/discard prompt -> answer Discard
+        with mock.patch.object(seer_gui.QMessageBox, "question",
+                               return_value=seer_gui.QMessageBox.Discard):
+            self.tab.edit_mode.setChecked(False)
         self.assertTrue(self.tab.node_fields["x"].isReadOnly())
         self.assertFalse(self.tab.node_type.isEnabled())
 
