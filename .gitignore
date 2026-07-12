@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# editor / OS
+.DS_Store
+.conversation/
+
+# generated calibration / map outputs (from Save buttons)
+calibration_result.yaml
+scanned.smap
+edited.smap
+.omc/
+
+# local-only map/model fixtures (real robot data — never commit)
+maps/*.smap
+maps/*.model.json
+maps/*.json

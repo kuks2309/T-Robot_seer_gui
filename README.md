@@ -1,0 +1,145 @@
+# T-Robot_seer_gui — SEER Robokit desktop GUI
+
+git 협업 모드: team
+
+A standalone PyQt5 desktop GUI (Graphical User Interface) that controls a
+SEER Robokit robot over the Robokit TCP/IP API (no ROS). It provides map
+navigation, task chains, jog driving, model editing, map push/pull, SLAM
+mapping, node/path map editing, and 2D LiDAR calibration — with a
+Software-In-the-Loop (SIL) simulator that speaks the real wire protocol so
+everything can be tested without a robot.
+
+- **Run the GUI**: `python3 seer_gui.py <robot_ip>` (tabs: Map / Model /
+  Task Chain / Calibration / Robot Status / Log)
+- **Standalone 2D LiDAR calibration**: `python3 lidar_cal2d/calibrate.py <robot_ip>`
+- **Run commands & usage**: see [RUN.md](RUN.md)
+- **Feature details / changelog**: see [docs/code_updates/](docs/code_updates/)
+
+Protocol: SEER Robokit API Protocol
+(<https://seer-group.feishu.cn/wiki/> — TCP/IP API), followed by the tutorial
+flow: relocation 2002 → poll 1021 → (confirm 2003, old Robokit only) → path
+navigation 3051 → poll 1020 until task_status=4.
+
+## Usage
+
+```bash
+python3 robokit_client.py            # prompts for robot IP
+python3 robokit_client.py <robot_ip>
+```
+
+Flow: on connect the client first shows **battery status (1007)** and the
+**station list of the loaded map (1301)**, then asks the relocation mode
+(skip / auto / home / coordinates) once, then takes target station names
+(e.g. `LM1`) repeatedly; a target not in the station list asks for
+confirmation before sending; `q` quits. Battery below 20% (not charging)
+prints a warning.
+
+## Test (no robot required)
+
+```bash
+python3 -m unittest discover -p "test_*.py"   # unit + SIL, 18 tests
+```
+
+`test_robokit_client.py` runs a mock Robokit TCP server speaking the real
+wire protocol (16-byte header + JSON, response no. = request + 10000) and
+verifies framing, serial matching, the 2002→1021(→2003) relocation flow and
+the 3051→1020 navigation flow. 6 tests.
+
+## SIL (Software-In-the-Loop)
+
+`robokit_sim.py` is a time-based Robokit simulator: relocation takes real
+time, the robot travels between stations at a configurable speed with
+interpolated position (1004), and 3001/3002/3003 pause/resume/cancel work.
+
+Manual SIL session (two terminals):
+
+```bash
+# terminal 1 — simulator on the real ports 19204/19205/19206
+python3 robokit_sim.py            # options: --speed 0.5 --reloc-time 1.5 --old-rbk --map map.json
+
+# terminal 2 — the unmodified client, pointed at localhost
+python3 robokit_client.py 127.0.0.1
+```
+
+Default map: LM1(0,0) LM2(2,0) LM3(2,2) LM4(0,2). A custom map is a JSON
+file `{"LM1": [0, 0], ...}` passed with `--map`.
+
+Automated SIL suite: `test_sil.py` (9 tests) drives the real client against
+the simulator on ephemeral ports — full tutorial loop with travel timing,
+mid-travel position interpolation, pause/resume/cancel, unknown-station
+failure, and the pre-3.4.6.1800 (`--old-rbk`) 2003-confirm path. End-to-end
+scripted CLI session against the simulator verified 2026-07-10 (15/15 tests
+passing).
+
+## Control UI (seer_gui.py)
+
+Standalone PyQt5 app (independent of any ROS/T-AMR UI), three tabs on one
+worker thread:
+
+```bash
+python3 seer_gui.py 127.0.0.1        # or omit the IP to get a prompt
+```
+
+- **Map**: downloads the loaded map (1300 -> 4011, config port 19207); draws
+  the point cloud, path edges, station nodes (1301 authoritative; ChargePoint
+  amber) and the live robot pose (1004, 200 ms poll). Click a node -> confirm
+  -> 3051 path navigation (robot auto-routes); the planned route is
+  highlighted green. Wheel = zoom, drag = pan.
+- **Task Chain**: add stations in the order you want, reorder (Up/Down),
+  then "Send Task Chain (3066)" — a designated path the robot follows exactly
+  (no re-planning). Non-adjacent picks are auto-expanded via shortest path so
+  3066's "no jump" rule holds; the chain is drawn purple with sequence numbers.
+  Cancel sends 3003.
+- **Robot Status**: battery/charging/voltage (1007), position/angle/current
+  station (1004), navigation status + target (1020), localization (1021).
+
+`parse_smap()` returns (points, curves, stations, graph); field names verified
+against a real robot map (260709_test.smap, header v1.0.6). The graph is used
+only to preview/validate routes — the robot does its own planning.
+
+- 3051 (Map tab) = give one target, robot picks the path.
+- 3066 (Task Chain tab) = give the exact node sequence, robot follows it.
+
+SIL with a real map: `python3 robokit_sim.py --smap maps/260709_test.smap`
+serves the real .smap via 4011 and routes along its edge graph (BFS shortest
+path), so a LM2->LM5 goto travels LM2->LM3->LM5 instead of cutting diagonally.
+
+## Function table (robokit_client.py)
+
+| Function | Role | Notes |
+|---|---|---|
+| `RobokitClient._conn(role)` | lazy TCP connect per port role, reused | status 19204 / control 19205 / nav 19206 |
+| `RobokitClient._recv_exact(sock, n)` | read exactly n bytes | raises `RobokitError` on close |
+| `RobokitClient.call(role, api_no, data)` | one request/response (question-answer mode) | checks sync, serial, res_no=req+10000, ret_code |
+| `RobokitClient.reloc_status()` | query 1021 | returns `reloc_status` |
+| `RobokitClient.battery()` | query 1007 | battery_level [0,1], charging, voltage, ... |
+| `RobokitClient.stations()` | query 1301 | station objects of the loaded map (id/type/x/y/r) |
+| `_print_startup_info(client)` | show battery + station list at startup | returns known-station dict for input validation |
+| `RobokitClient.relocalize(params, timeout)` | tutorial steps 3–5 | params None=wait only, `{"isAuto":true}`, `{"home":true}`, or x/y/angle |
+| `RobokitClient.goto(target, source, ...)` | tutorial steps 6–7 | extra kwargs pass through to 3051 JSON (max_speed, method, ...) |
+| `RobokitClient.goto_list(waypoints, ...)` | designated path (3066) | ordered adjacent node list; robot follows it exactly, no re-plan |
+| `RobokitClient.close()` | close all sockets | |
+| `_ask_reloc_params()` | interactive relocation mode prompt | |
+| `main(argv)` | IP input → relocalize → target-input loop | IP from argv[1] or prompt |
+
+Module globals: protocol constants only (ports, API numbers, status enums,
+`POLL_INTERVAL=0.2s` per the wiki's 100–200 ms request-interval guidance).
+
+## Function table (robokit_sim.py)
+
+| Function | Role |
+|---|---|
+| `SimRobot._pos_now()` / `_tick()` | position interpolation and time-driven state transitions (reloc done, arrival) |
+| `SimRobot.handle(api_no, data)` | API router (2002/2003, 3051, 3001-3003, 1004/1005/1020/1021); unknown API -> ret_code 1 |
+| `SimRobot._h_*` | one handler per API, mutate/read state under `self.lock` |
+| `SimServer.start()` | bind status/control/nav ports (0 = ephemeral, `bound` exposes actual), thread per connection |
+| `SimServer._serve_conn()` | wire protocol: parse header, dispatch, reply serial-matched response (+10000) |
+| `main()` | CLI: `--speed --reloc-time --old-rbk --map`, runs on real ports 19204-19206 |
+
+State: `SimRobot` holds map/pose/reloc/task state guarded by one lock; no other globals.
+
+## Constraints from the wiki
+
+- One request at a time per connection (question-answer mode).
+- 3051 is for single-robot scenarios only — do not use under a fleet scheduler.
+- `task_id` must be unique; a new 3051 cancels the task in progress.
