@@ -212,6 +212,95 @@ class MapViewTest(unittest.TestCase):
         self.assertEqual(self.view.station_at(px + 3, py - 3)["id"], "LM1")
         self.assertIsNone(self.view.station_at(px + 100, py))
 
+    def test_resize_keeps_user_zoom(self):
+        # user zooms in, then a layout change resizes the view (e.g. the edit
+        # panel appearing) -> the zoom must NOT reset back to fit
+        self.view._scale *= 4.0
+        zoomed = self.view._scale
+        self.view.resizeEvent(None)         # a resize after the first fit
+        self.assertAlmostEqual(self.view._scale, zoomed)
+
+    def test_explicit_set_map_still_refits(self):
+        # loading a fresh robot map (refit=True) should re-fit regardless
+        self.view._scale = 999.0
+        self.view.set_map({"points": [(-2.0, -2.0), (2.0, 2.0)],
+                           "curves": [], "stations": []}, refit=True)
+        self.assertNotAlmostEqual(self.view._scale, 999.0)
+
+
+class ModelViewClickTest(unittest.TestCase):
+    """Clicking a drawn element on the Model view emits element_clicked."""
+
+    def setUp(self):
+        self.view = seer_gui.ModelView()
+        self.view.resize(400, 400)
+        self.view.set_model(
+            {"head": 1.0, "tail": 1.0, "width": 1.4, "height": 0.5,
+             "rot_radius": 1.22},
+            [{"name": "Front", "x": 0.4, "y": -0.25, "yaw": -45.0,
+              "minAngle": -130, "maxAngle": 130},
+             {"name": "RearL", "x": -0.4, "y": 0.25, "yaw": 135.0,
+              "minAngle": -130, "maxAngle": 130}],
+            [{"name": "FrontWalk", "x": 0.3, "y": 0.0, "yaw": 0.0},
+             {"name": "RearWalk", "x": -0.3, "y": 0.0, "yaw": 0.0}])
+        self.got = []
+        self.view.element_clicked.connect(lambda k, i: self.got.append((k, i)))
+
+    def _click(self, rx, ry):
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtCore import Qt, QPoint, QEvent
+        to_s = self.view._transform()[-1]
+        sx, sy = to_s(rx, ry)
+        self.got.clear()
+        self.view.mousePressEvent(QMouseEvent(
+            QEvent.MouseButtonPress, QPoint(int(sx), int(sy)),
+            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        return self.got[0] if self.got else None
+
+    def test_click_chassis_center(self):
+        self.assertEqual(self._click(0.0, 0.3), ("chassis", 0))
+
+    def test_click_wheels(self):
+        self.assertEqual(self._click(0.3, 0.0), ("wheel", 0))
+        self.assertEqual(self._click(-0.3, 0.0), ("wheel", 1))
+
+    def test_click_laser_fan_selects_laser(self):
+        # somewhere in the front laser's fan (outside the body) selects it
+        hit = None
+        for rx in [i * 0.1 for i in range(-15, 16)]:
+            for ry in [j * 0.1 for j in range(-15, 16)]:
+                if self._click(rx, ry) == ("laser", 0):
+                    hit = (rx, ry)
+                    break
+            if hit:
+                break
+        self.assertIsNotNone(hit, "front laser fan not clickable anywhere")
+
+
+class ModelTabClickTest(unittest.TestCase):
+    """A view click routes to the matching device-list row."""
+
+    def test_view_click_selects_tree_row(self):
+        tab = seer_gui.ModelTab()
+        tab._lasers = [{"name": "Front"}, {"name": "RearL"}]
+        tab._wheels = [{"name": "FrontWalk"}, {"name": "RearWalk"}]
+        tab._geom = {"head": 1.0, "tail": 1.0, "width": 1.4}
+        tab._rebuild_tree()
+        tab._on_view_click("laser", 1)
+        self.assertEqual(tab.tree.currentRow(), 2)          # 1 + idx
+        tab._on_view_click("wheel", 0)
+        self.assertEqual(tab.tree.currentRow(), 3)          # 1 + n_laser + idx
+        tab._on_view_click("chassis", 0)
+        self.assertEqual(tab.tree.currentRow(), 0)
+
+    def test_panels_have_fixed_width(self):
+        # fixed widths keep the centre model view from rescaling when the
+        # selection changes the property panel's longest label
+        tab = seer_gui.ModelTab()
+        self.assertEqual(tab.prop_box.minimumWidth(),
+                         tab.prop_box.maximumWidth())
+        self.assertEqual(tab.tree.minimumWidth(), tab.tree.maximumWidth())
+
 
 class WorkerSilTest(unittest.TestCase):
     """RobotWorker against the simulator: map + pose + click-to-goto."""
@@ -445,6 +534,20 @@ class WorkerMapPushPullTest(unittest.TestCase):
                     saved = None
         self.assertIsNotNone(saved, "pulled map file not written")
         self.assertIn("advancedPointList", saved)
+        worker.stop(); worker.wait(2000)
+
+    def test_pull_map_reflects_on_screen(self):
+        # pulling must also redraw the map (emit map_loaded), not just save
+        worker, _logs = self._start_worker()
+        got = []
+        worker.map_loaded.connect(lambda d: got.append(d))
+        worker.request_pull_map(self.tmp)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not got:
+            _app.processEvents(); time.sleep(0.01)
+        self.assertTrue(got, "pull did not emit map_loaded (no screen refresh)")
+        self.assertIn("raw", got[-1])
+        self.assertIn("stations", got[-1])
         worker.stop(); worker.wait(2000)
 
     def test_push_map_uploads_and_stores(self):
@@ -759,6 +862,16 @@ class JogKeyboardGuardTest(unittest.TestCase):
         self.view.focusOutEvent(QFocusEvent(QEvent.FocusOut))
         self.assertEqual(self.win.worker._jog, "stop")
 
+    def test_focus_out_while_idle_does_not_stop(self):
+        # no jog running -> focus-out must NOT queue a redundant 2000 stop
+        # (this was spamming "jog stop (2000)" into the log)
+        from PyQt5.QtGui import QFocusEvent
+        from PyQt5.QtCore import QEvent
+        self.win.map_tab.jog_mode.setChecked(True)
+        self.win.worker._jog = None            # idle, nothing held
+        self.view.focusOutEvent(QFocusEvent(QEvent.FocusOut))
+        self.assertIsNone(self.win.worker._jog)
+
     def test_non_jog_key_ignored(self):
         self.win.map_tab.jog_mode.setChecked(True)
         self.win.worker._jog = None
@@ -877,6 +990,45 @@ class MapEditIntegrationTest(unittest.TestCase):
         self.tab.set_raw_smap(raw)
         self.tab.edit_mode.setChecked(True)     # deep-copies raw -> _edit_smap
 
+    def test_edit_mode_disables_other_controls(self):
+        # entering edit locks out pull/push/nav/mapping/relocate/jog
+        for w in (self.tab.pull_map, self.tab.push_map, self.tab.nav_path,
+                  self.tab.nav_free, self.tab.map_start, self.tab.reloc_mode,
+                  self.tab.jog_mode):
+            self.assertFalse(w.isEnabled(), "%s not disabled in edit mode" % w)
+        # leaving edit restores them
+        with mock.patch.object(seer_gui.QMessageBox, "question",
+                               return_value=seer_gui.QMessageBox.Discard):
+            self.tab.edit_mode.setChecked(False)
+        for w in (self.tab.pull_map, self.tab.push_map, self.tab.nav_path,
+                  self.tab.nav_free, self.tab.map_start, self.tab.reloc_mode,
+                  self.tab.jog_mode):
+            self.assertTrue(w.isEnabled(), "%s not restored after edit" % w)
+
+    def test_apply_pushes_and_exits_edit_mode(self):
+        self.tab._edit_add_node(1.0, 1.0)       # make an edit -> LM2
+        with mock.patch.object(seer_gui.QMessageBox, "question",
+                               return_value=seer_gui.QMessageBox.Yes):
+            self.tab._apply_edited()
+        # pushed to the robot AND edit mode turned off (no lingering prompt)
+        self.assertIsNotNone(self.worker.pushed)
+        self.assertIn("LM2", seer_gui.smap_station_names(self.worker.pushed))
+        self.assertFalse(self.tab.edit_mode.isChecked())
+        self.assertFalse(self.tab.view.edit_mode)
+
+    def test_edit_toggle_is_a_checkable_button(self):
+        # Edit is now a colored toggle button, not a checkbox
+        from PyQt5.QtWidgets import QPushButton
+        self.assertIsInstance(self.tab.edit_mode, QPushButton)
+        self.assertTrue(self.tab.edit_mode.isCheckable())
+        self.assertTrue(self.tab.edit_mode.styleSheet())   # green while active
+        # label toggles Edit <-> Exit Edit (setUp left it in edit mode)
+        self.assertEqual(self.tab.edit_mode.text(), "Exit Edit")
+        with mock.patch.object(seer_gui.QMessageBox, "question",
+                               return_value=seer_gui.QMessageBox.Discard):
+            self.tab.edit_mode.setChecked(False)
+        self.assertEqual(self.tab.edit_mode.text(), "Edit")
+
     def test_add_move_link_delete_and_apply(self):
         self.tab._edit_add_node(2.0, 3.0)       # -> LM2
         self.assertIn("LM2", seer_gui.smap_station_names(self.tab._edit_smap))
@@ -954,6 +1106,103 @@ class MapEditIntegrationTest(unittest.TestCase):
         self.tab._toggle_edge_prop("maxspeed", "double", True)    # re-check
         self.assertIsNotNone(seer_gui.smap_edge_prop(
             self.tab._edit_smap, "LM1", "LM2", "maxspeed"))
+
+
+class MultiSelectBatchTest(unittest.TestCase):
+    """Ctrl/box multi-selection is node/edge exclusive; batch edits all."""
+
+    def setUp(self):
+        self.worker = _FakeWorker()
+        self.shared = {"graph": {}, "station": "", "mapview": None}
+        self.tab = seer_gui.MapTab(self.worker, self.shared)
+        raw = {"advancedPointList": [], "advancedCurveList": [],
+               "normalPosList": []}
+        seer_gui.smap_add_station(raw, "LM1", 0.0, 0.0)
+        seer_gui.smap_add_station(raw, "LM2", 5.0, 0.0)
+        seer_gui.smap_add_station(raw, "LM3", 5.0, 5.0)
+        seer_gui.smap_toggle_edge(raw, "LM1", "LM2")
+        seer_gui.smap_toggle_edge(raw, "LM2", "LM3")
+        self.tab.set_raw_smap(raw)
+        self.tab.edit_mode.setChecked(True)     # deep-copies raw -> _edit_smap
+
+    def test_selecting_edge_clears_selected_nodes(self):
+        # "노드랑 경로 둘다 선택되는일이 없어야함" — mutually exclusive sets
+        view = self.tab.view
+        view._toggle_sel_node("LM1")
+        view._toggle_sel_node("LM2")
+        self.assertEqual(view.edit_sel_nodes, {"LM1", "LM2"})
+        view._toggle_sel_edge(("LM1", "LM2"))
+        self.assertEqual(view.edit_sel_nodes, set())          # nodes cleared
+        self.assertEqual(view.edit_sel_edges, {("LM1", "LM2")})
+
+    def test_selecting_node_clears_selected_edges(self):
+        view = self.tab.view
+        view._toggle_sel_edge(("LM1", "LM2"))
+        view._toggle_sel_node("LM3")
+        self.assertEqual(view.edit_sel_edges, set())          # edges cleared
+        self.assertEqual(view.edit_sel_nodes, {"LM3"})
+
+    def test_batch_edge_sets_maxspeed_both_directions(self):
+        self.tab._show_batch("edge", [], [("LM1", "LM2"), ("LM2", "LM3")])
+        chk, w, _k = self.tab._batch_widgets["maxspeed"]
+        chk.setChecked(True)
+        w.setText("0.7")
+        self.tab._apply_batch()
+        for a, b in (("LM1", "LM2"), ("LM2", "LM1"),
+                     ("LM2", "LM3"), ("LM3", "LM2")):
+            d = dict((k, v) for k, _t, v in
+                     seer_gui.smap_edge_props(self.tab._edit_smap, a, b))
+            self.assertAlmostEqual(d["maxspeed"], 0.7)
+
+    def test_batch_edge_skips_unchecked_fields(self):
+        self.tab._show_batch("edge", [], [("LM1", "LM2")])
+        # nothing checked -> apply is a no-op, maxspeed stays default 0.0
+        self.tab._apply_batch()
+        d = dict((k, v) for k, _t, v in
+                 seer_gui.smap_edge_props(self.tab._edit_smap, "LM1", "LM2"))
+        self.assertAlmostEqual(d["maxspeed"], 0.0)
+
+    def test_batch_node_sets_angle(self):
+        self.tab._show_batch("node", ["LM1", "LM3"], [])
+        chk, w, _k = self.tab._batch_widgets["angle"]
+        chk.setChecked(True)
+        w.setText("90")
+        self.tab._apply_batch()
+        for name in ("LM1", "LM3"):
+            st = seer_gui._smap_station(self.tab._edit_smap, name)
+            self.assertAlmostEqual(st.get("dir", 0.0), math.radians(90), 3)
+
+    def test_plain_click_node_shows_panel(self):
+        # plain (non-Ctrl) click must open the node panel, not stay hidden
+        self.tab.view._select("LM1")            # what a plain click emits
+        self.tab.on_node_selected("LM1")
+        self.assertFalse(self.tab.node_box.isHidden())
+        self.assertTrue(self.tab.batch_box.isHidden())
+        self.assertEqual(self.tab._sel_node, "LM1")
+
+    def test_plain_click_edge_shows_panel(self):
+        self.tab.on_edge_selected("LM1", "LM2")
+        self.assertFalse(self.tab.edge_box.isHidden())
+        self.assertTrue(self.tab.batch_box.isHidden())
+        self.assertEqual(self.tab._sel_edge, ("LM1", "LM2"))
+
+    def test_single_click_after_batch_hides_batch(self):
+        # switching from a batch selection to a single click hides the batch box
+        self.tab.on_selection_changed(["LM1", "LM2"], [])
+        self.assertFalse(self.tab.batch_box.isHidden())
+        self.tab.on_edge_selected("LM1", "LM2")
+        self.assertTrue(self.tab.batch_box.isHidden())
+        self.assertFalse(self.tab.edge_box.isHidden())
+
+    def test_routing_single_vs_batch(self):
+        # >1 nodes -> batch panel shown; 1 node -> batch hidden.
+        # isHidden() reflects the explicit visibility flag (isVisible() would
+        # be False here because the top-level window is never shown offscreen).
+        self.tab.on_selection_changed(["LM1", "LM2"], [])
+        self.assertFalse(self.tab.batch_box.isHidden())
+        self.assertEqual(self.tab._batch_kind, "node")
+        self.tab.on_selection_changed(["LM1"], [])
+        self.assertTrue(self.tab.batch_box.isHidden())
 
 
 class TaskChainSendTest(unittest.TestCase):

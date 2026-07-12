@@ -46,6 +46,7 @@ API_LOCK = 4005
 API_UNLOCK = 4006
 API_STOP_MOTION = 2000
 API_OPEN_LOOP = 2010
+API_SWITCH_MAP = 2022
 API_UPLOAD_MAP = 4010
 API_DOWNLOAD_MAP = 4011
 API_UPLOAD_MODEL = 4200
@@ -218,9 +219,20 @@ class RobokitClient:
         """Push a whole map (smap JSON) to the robot (4010, config port).
 
         The request body IS the entire map JSON; the robot stores it and the
-        response carries only ret_code/err_msg.
+        response carries only ret_code/err_msg. NOTE: 4010 only STORES the map;
+        it does NOT switch the active (current) map — call switch_map() after
+        it so navigation actually uses the uploaded map's stations.
         """
         return self.call("config", API_UPLOAD_MAP, smap)
+
+    def switch_map(self, map_name):
+        """Switch the robot's active/current map (2022, control port).
+
+        After parsing/validating the map, current_map updates to map_name and
+        the load status becomes 'Map Loaded Successfully'. The map must already
+        be stored on the robot (e.g. after upload_map).
+        """
+        return self.call("control", API_SWITCH_MAP, {"map_name": map_name})
 
     def open_loop(self, vx=0.0, vy=0.0, w=0.0, duration=400):
         """Open-loop (jog) motion (2010, control port).

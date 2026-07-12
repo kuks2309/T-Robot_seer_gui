@@ -747,8 +747,11 @@ class RobotWorker(QThread):
         self._jog = (float(vx), float(vy), float(w))
 
     def stop_jog(self):
-        """Request an open-loop stop (2000 sent once, then idle)."""
-        self._jog = "stop"
+        """Request an open-loop stop (2000 sent once, then idle). Only acts
+        when a jog is actually running, so focus-out / tab-switch / mode-off
+        while idle don't spam redundant 2000 stops into the log."""
+        if isinstance(self._jog, tuple):
+            self._jog = "stop"
 
     def request_goto(self, target, speed=None, wspeed=None):
         self._cmds.put(("goto", (target, speed, wspeed)))
@@ -1133,12 +1136,34 @@ class RobotWorker(QThread):
                     with open(arg, "w", encoding="utf-8") as f:
                         _json.dump(smap, f, ensure_ascii=False, indent=2)
                     self._log("← map '%s' saved to %s" % (name, arg))
+                    # reflect the pulled map on screen too (not just to file)
+                    try:
+                        points, curves, map_stations, graph = parse_smap(smap)
+                    except ValueError:
+                        points, curves, map_stations, graph = [], [], [], {}
+                    stations = client.stations() or map_stations
+                    self.map_loaded.emit({"name": name, "points": points,
+                                          "curves": curves, "stations": stations,
+                                          "graph": graph, "raw": smap})
+                    self._log("map refreshed on screen")
                 elif cmd == "push_map":
                     resp = self._cmd(client, "push map", "config",
                                      rnc.API_UPLOAD_MAP, arg)
                     if resp.get("ret_code", 0) == 0:
+                        # 4010 only STORES the map; switch (2022) so the robot's
+                        # navigation actually uses it (else new nodes are "not
+                        # found"). Switch to the pushed map's own name.
+                        name = (arg.get("mapName") or arg.get("map_name")
+                                or client.loaded_map().get("current_map", ""))
+                        if name:
+                            sw = self._cmd(client, "switch map", "control",
+                                           rnc.API_SWITCH_MAP,
+                                           {"map_name": name})
+                            if sw.get("ret_code", 0) == 0:
+                                self._log("active map switched (2022): %s"
+                                          % name)
                         self._load_map(client)   # redraw from the robot's map
-                        self._log("map pushed and reloaded")
+                        self._log("map pushed, switched and reloaded")
                 elif cmd == "start_mapping":
                     slam_type, real_time, params = arg
                     body = {"slam_type": slam_type, "real_time": real_time}
@@ -1198,6 +1223,7 @@ class MapView(QWidget):
     edit_cancel = pyqtSignal()                        # Esc: back to select tool
     node_selected = pyqtSignal(str)                   # selected node ("" = none)
     edge_selected = pyqtSignal(str, str)              # selected edge a,b ("","")
+    selection_changed = pyqtSignal(list, list)        # multi: nodes, edges
 
     BG = QColor("#1a1c20")
     PT = QColor("#6a7078")
@@ -1227,6 +1253,7 @@ class MapView(QWidget):
         self.route = []                         # station ids to highlight (green)
         self.chain = []                         # task-chain preview ids (purple)
         self._scale, self._cx, self._cy = 50.0, 0.0, 0.0
+        self._fitted = False        # auto-fit only once; then keep user's zoom
         self._drag = None
         self.relocate_mode = False
         self._reloc_drag = None                 # (wx, wy, cur_wx, cur_wy)
@@ -1239,6 +1266,10 @@ class MapView(QWidget):
         self._path_cursor = None                # (wx, wy) rubber-band end
         self.edit_edges = []                    # [(a, b)] name pairs for hit-test
         self.edit_sel_edge = None               # selected edge (a, b)
+        self.edit_sel_edges = set()             # box-selected edges {(a, b), ...}
+        self.edit_sel_nodes = set()             # multi-selected nodes {name, ...}
+        self._box_drag = None                   # (x0, y0, x1, y1) screen box-select
+        self._box_additive = False              # Ctrl held when box started
         self.jog_key = None                     # callback(qt_key, pressed)->bool
         self.jog_stop = None                    # callback() to halt jog
         self.setMinimumSize(640, 480)
@@ -1288,6 +1319,8 @@ class MapView(QWidget):
                        QPointF(*self.w2s(b["x"], b["y"])))
 
     def fit(self):
+        if self.width() <= 1 or self.height() <= 1:
+            return                      # not laid out yet; retry on next resize
         xs = [p[0] for p in self.points] + [s["x"] for s in self.stations]
         ys = [p[1] for p in self.points] + [s["y"] for s in self.stations]
         if not xs:
@@ -1296,6 +1329,7 @@ class MapView(QWidget):
         spanx = max(max(xs) - min(xs), 1e-3)
         spany = max(max(ys) - min(ys), 1e-3)
         self._scale = 0.9 * min(self.width() / spanx, self.height() / spany)
+        self._fitted = True
 
     # -- world <-> screen ----------------------------------------------------
 
@@ -1371,19 +1405,30 @@ class MapView(QWidget):
                         self.edit_link_node.emit(edge[0], edge[1])
                 self.update()
                 return
-            # select tool: node select+drag; else edge select; else clear
+            # select tool. Selection is EITHER nodes OR edges, never both.
+            #  - plain click node -> single node (+drag); plain empty -> box
+            #    select edges fully inside; Ctrl+click node/edge -> toggle into
+            #    the multi-selection of that kind (clears the other kind).
+            ctrl = bool(ev.modifiers() & Qt.ControlModifier)
             if s:
-                self.edit_sel_edge = None
-                self._select(s["id"])
-                self._node_drag = s["id"]
-            else:
-                edge = self.edge_at(ev.x(), ev.y())
-                self._select(None)
-                self.edit_sel_edge = edge
-                if edge:
-                    self.edge_selected.emit(edge[0], edge[1])
+                if ctrl:
+                    self._toggle_sel_node(s["id"])
                 else:
-                    self.edge_selected.emit("", "")
+                    self.edit_sel_edge = None
+                    self.edit_sel_edges = set()
+                    self.edit_sel_nodes = set()
+                    self._select(s["id"])   # -> node_selected -> shows panel
+                    self._node_drag = s["id"]
+                self.update()
+                return
+            if ctrl:
+                edge = self.edge_at(ev.x(), ev.y())
+                if edge:                        # Ctrl+click a path -> toggle it
+                    self._toggle_sel_edge(edge)
+                    self.update()
+                    return
+            self._box_additive = ctrl
+            self._box_drag = (ev.x(), ev.y(), ev.x(), ev.y())
             self.update()
             return
         if self.relocate_mode:
@@ -1401,7 +1446,38 @@ class MapView(QWidget):
         self.edit_selected = name
         self.node_selected.emit(name or "")
 
+    def _emit_selection(self):
+        self.selection_changed.emit(
+            sorted(self.edit_sel_nodes),
+            [list(e) for e in sorted(self.edit_sel_edges)])
+
+    def _toggle_sel_node(self, name):
+        # nodes and edges are mutually exclusive
+        self.edit_sel_edges = set()
+        self.edit_sel_edge = None
+        self.edit_selected = None
+        if name in self.edit_sel_nodes:
+            self.edit_sel_nodes.discard(name)
+        else:
+            self.edit_sel_nodes.add(name)
+        self._emit_selection()
+
+    def _toggle_sel_edge(self, edge):
+        self.edit_sel_nodes = set()
+        self.edit_selected = None
+        self.edit_sel_edge = None
+        if edge in self.edit_sel_edges:
+            self.edit_sel_edges.discard(edge)
+        else:
+            self.edit_sel_edges.add(edge)
+        self._emit_selection()
+
     def mouseMoveEvent(self, ev):
+        if self._box_drag is not None:
+            self._box_drag = (self._box_drag[0], self._box_drag[1],
+                              ev.x(), ev.y())
+            self.update()
+            return
         if self._node_place is not None:
             wx, wy = self.s2w(ev.x(), ev.y())
             self._node_place = (self._node_place[0], self._node_place[1],
@@ -1429,6 +1505,47 @@ class MapView(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, ev):
+        if self._box_drag is not None:
+            x0, y0, x1, y1 = self._box_drag
+            self._box_drag = None
+            if abs(x1 - x0) < 4 and abs(y1 - y0) < 4:
+                # tiny drag == click -> single edge select (or clear)
+                edge = self.edge_at(x1, y1)
+                self._select(None)
+                self.edit_sel_nodes = set()
+                self.edit_sel_edges = set()
+                self.edit_sel_edge = edge
+                if edge:                    # -> edge_selected -> shows panel
+                    self.edge_selected.emit(edge[0], edge[1])
+                else:
+                    self.edge_selected.emit("", "")
+            else:
+                # box-select edges whose BOTH endpoints are inside the box
+                # (edges only; never mixes node selection)
+                lo_x, hi_x = sorted((x0, x1))
+                lo_y, hi_y = sorted((y0, y1))
+                sel = set()
+                for a, b in self.edit_edges:
+                    sa, sb = self.by_id.get(a), self.by_id.get(b)
+                    if not sa or not sb:
+                        continue
+                    ax, ay = self.w2s(sa["x"], sa["y"])
+                    bx, by = self.w2s(sb["x"], sb["y"])
+                    if (lo_x <= ax <= hi_x and lo_y <= ay <= hi_y
+                            and lo_x <= bx <= hi_x and lo_y <= by <= hi_y):
+                        sel.add((a, b))
+                if self._box_additive:
+                    self.edit_sel_edges |= sel
+                else:
+                    self.edit_sel_edges = sel
+                self.edit_sel_nodes = set()
+                self._select(None)
+                self.edit_sel_edge = None
+                self.edge_selected.emit("", "")
+                self._emit_selection()
+            self.update()
+            self.edit_gesture_end.emit()
+            return
         if self._node_place is not None:
             x0, y0, x1, y1 = self._node_place
             angle = math.atan2(y1 - y0, x1 - x0)   # drag direction = heading
@@ -1457,7 +1574,8 @@ class MapView(QWidget):
         self.edit_gesture_end.emit()
 
     def wheelEvent(self, ev):
-        factor = 1.25 if ev.angleDelta().y() > 0 else 0.8
+        # wheel DOWN zooms in, wheel UP zooms out
+        factor = 1.25 if ev.angleDelta().y() < 0 else 0.8
         self._scale = max(2.0, min(2000.0, self._scale * factor))
         self.update()
 
@@ -1470,13 +1588,31 @@ class MapView(QWidget):
             self._path_from = None
             self._path_cursor = None
             self._node_drag = None
+            self._box_drag = None
+            self.edit_sel_edges = set()
+            self.edit_sel_nodes = set()
             self.update()
             self.edit_cancel.emit()
             ev.accept()
             return
         if self.edit_mode and ev.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            if self.edit_sel_nodes:             # multi-selected nodes -> delete
+                for nm in list(self.edit_sel_nodes):
+                    self.edit_delete_node.emit(nm)
+                self.edit_sel_nodes = set()
+                self._emit_selection()
+                ev.accept()
+                return
             if self.edit_selected:              # selected node -> delete it
                 self.edit_delete_node.emit(self.edit_selected)
+                ev.accept()
+                return
+            if self.edit_sel_edges:             # box-selected paths -> delete all
+                for a, b in list(self.edit_sel_edges):
+                    self.edit_link_node.emit(a, b)   # toggle off = remove edge
+                self.edit_sel_edges = set()
+                self.edit_sel_edge = None
+                self._emit_selection()
                 ev.accept()
                 return
             if self.edit_sel_edge:              # selected path -> delete it
@@ -1504,7 +1640,10 @@ class MapView(QWidget):
         super().focusOutEvent(ev)
 
     def resizeEvent(self, _ev):
-        self.fit()
+        # only auto-fit the very first time we get a real size; after that a
+        # resize (e.g. the edit panel appearing) must keep the user's zoom/pan
+        if not self._fitted:
+            self.fit()
 
     # -- painting --------------------------------------------------------------
 
@@ -1522,14 +1661,25 @@ class MapView(QWidget):
         for x0, y0, x1, y1 in self.curves:
             a, b = self.w2s(x0, y0), self.w2s(x1, y1)
             p.drawLine(QPointF(*a), QPointF(*b))
-        # highlight the edge selected in the editor
-        if self.edit_mode and self.edit_sel_edge:
-            sa = self.by_id.get(self.edit_sel_edge[0])
-            sb = self.by_id.get(self.edit_sel_edge[1])
-            if sa and sb:
-                p.setPen(QPen(QColor("#facc15"), 3))
-                p.drawLine(QPointF(*self.w2s(sa["x"], sa["y"])),
-                           QPointF(*self.w2s(sb["x"], sb["y"])))
+        # highlight selected edges (single click + box-selected multi)
+        if self.edit_mode:
+            hl = set(self.edit_sel_edges)
+            if self.edit_sel_edge:
+                hl.add(self.edit_sel_edge)
+            p.setPen(QPen(QColor("#facc15"), 3))
+            for a, b in hl:
+                sa, sb = self.by_id.get(a), self.by_id.get(b)
+                if sa and sb:
+                    p.drawLine(QPointF(*self.w2s(sa["x"], sa["y"])),
+                               QPointF(*self.w2s(sb["x"], sb["y"])))
+            # the box-select rubber-band
+            if self._box_drag is not None:
+                x0, y0, x1, y1 = self._box_drag
+                p.setPen(QPen(QColor("#facc15"), 1, Qt.DashLine))
+                p.setBrush(QColor(250, 204, 21, 30))
+                p.drawRect(QRectF(min(x0, x1), min(y0, y1),
+                                  abs(x1 - x0), abs(y1 - y0)))
+                p.setBrush(Qt.NoBrush)
 
         # live laser scan (1009): each lidar drawn as a soft translucent fan
         # (apex at the robot, sweeping through its beam endpoints) plus the
@@ -1627,7 +1777,8 @@ class MapView(QWidget):
                 p.setBrush(self.UNLINKED if unlinked else color)
                 p.drawEllipse(QPointF(sx, sy), 8, 8)
 
-            if self.edit_mode and s["id"] == self.edit_selected:
+            if self.edit_mode and (s["id"] == self.edit_selected
+                                   or s["id"] in self.edit_sel_nodes):
                 p.setPen(QPen(QColor("#facc15"), 2))
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(QPointF(sx, sy), 13, 13)
@@ -1770,8 +1921,9 @@ class MapTab(QWidget):
         self.show_laser.toggled.connect(self._set_show_laser)
         self.show_laser.setChecked(True)        # laser overlay on by default
         self.pull_map = QPushButton("Pull Map")
-        self.pull_map.setToolTip("download the robot's current map (4011) "
-                                 "and save it as a local .smap file")
+        self.pull_map.setToolTip("download the robot's current map (4011), "
+                                 "save it as a local .smap file, and redraw "
+                                 "it on screen")
         self.push_map = QPushButton("Push Map")
         self.push_map.setToolTip("upload a local .smap file to the robot "
                                  "and apply it (4010)")
@@ -1816,8 +1968,8 @@ class MapTab(QWidget):
         top.addWidget(self.nav_free)
         top.addWidget(self.reloc_mode)
         top.addWidget(self.show_laser)
-        top.addWidget(self.pull_map)
         top.addWidget(self.push_map)
+        top.addWidget(self.pull_map)
         top.addStretch(1)
         top.addWidget(self.map_start)
         top.addWidget(self.map_save)
@@ -1840,10 +1992,14 @@ class MapTab(QWidget):
         self._undo_stack = []                   # snapshots for Undo (Ctrl+Z)
         self._redo_stack = []                   # snapshots for Redo (Ctrl+Y)
         self._move_gesture = False              # a node-move drag is in progress
-        self.edit_mode = QCheckBox("Edit")
+        self.edit_mode = QPushButton("Edit")
+        self.edit_mode.setCheckable(True)       # colored toggle (like Seize)
         self.edit_mode.setToolTip("enter map editing (nodes / paths)")
+        self.edit_mode.setMinimumHeight(34)
+        self.edit_mode.setMinimumWidth(96)
+        self.edit_mode.setStyleSheet(self._edit_btn_style(False))
         self.edit_mode.toggled.connect(self._set_edit_mode)
-        # vertical icon tool palette (RoboShop-style), left of the map view
+        # S/N/P/D icon tool palette (RoboShop-style), sits in the edit row
         self.tool_select = QPushButton("S")
         self.tool_select.setToolTip("Select / move")
         self.tool_node = QPushButton("N")
@@ -1871,18 +2027,17 @@ class MapTab(QWidget):
                   self.tool_delete, self.edit_undo, self.edit_redo,
                   self.edit_save, self.edit_apply):
             b.setEnabled(False)
-        palette = QVBoxLayout()
-        palette.addWidget(self.tool_select)
-        palette.addWidget(self.tool_node)
-        palette.addWidget(self.tool_path)
-        palette.addWidget(self.tool_delete)
-        palette.addStretch(1)
         editrow = QHBoxLayout()
         editrow.addWidget(self.edit_mode)
         editrow.addWidget(self.edit_undo)
         editrow.addWidget(self.edit_redo)
         editrow.addWidget(self.edit_save)
         editrow.addWidget(self.edit_apply)
+        editrow.addSpacing(28)              # gap before the S/N/P/D tool palette
+        editrow.addWidget(self.tool_select)
+        editrow.addWidget(self.tool_node)
+        editrow.addWidget(self.tool_path)
+        editrow.addWidget(self.tool_delete)
         editrow.addStretch(1)
 
         # right-side map property panel (RoboShop-style), read-only metadata
@@ -1962,6 +2117,27 @@ class MapTab(QWidget):
         ebl.addStretch(1)
         self.edge_box.setVisible(False)
 
+        # batch panel: shown when multiple nodes OR paths are selected, to set
+        # a property (e.g. maxspeed) on all of them at once
+        self._batch_kind = None
+        self._batch_nodes = []
+        self._batch_edges = []
+        self._batch_widgets = {}
+        self.batch_box = QGroupBox("Batch")
+        self.batch_box.setMaximumWidth(230)
+        self.batch_form = QGridLayout()
+        self.batch_form.setVerticalSpacing(3)
+        _bw = QWidget()
+        _bw.setLayout(self.batch_form)
+        self.btn_batch_apply = QPushButton("Apply to selected")
+        self.btn_batch_apply.clicked.connect(self._apply_batch)
+        bbl = QVBoxLayout(self.batch_box)
+        bbl.addWidget(QLabel("check a field + set value → Apply"))
+        bbl.addWidget(_bw)
+        bbl.addWidget(self.btn_batch_apply)
+        bbl.addStretch(1)
+        self.batch_box.setVisible(False)
+
         # fixed-width right panel so showing/hiding a property box never
         # resizes the map view (which would re-fit and make the map jump)
         self.prop_panel = QWidget()
@@ -1971,10 +2147,10 @@ class MapTab(QWidget):
         ppl.addWidget(self.map_box)
         ppl.addWidget(self.node_box)
         ppl.addWidget(self.edge_box)
+        ppl.addWidget(self.batch_box)
         ppl.addStretch(1)
 
         body = QHBoxLayout()
-        body.addLayout(palette)
         body.addWidget(self.view, 1)
         body.addWidget(self.prop_panel)
 
@@ -2010,6 +2186,7 @@ class MapTab(QWidget):
         self.view.edit_delete_node.connect(self._edit_delete_node)
         self.view.node_selected.connect(self.on_node_selected)
         self.view.edge_selected.connect(self.on_edge_selected)
+        self.view.selection_changed.connect(self.on_selection_changed)
         # keyboard jog is handled by the map view, but only while IT has focus
         self.view.jog_key = self._on_jog_key
         self.view.jog_stop = self.worker.stop_jog
@@ -2077,7 +2254,7 @@ class MapTab(QWidget):
         if not path:
             return
         self.worker.request_pull_map(path)
-        self.hint.setText("pulling map (4011) -> %s" % path)
+        self.hint.setText("pulling map (4011) -> %s (also redrawing)" % path)
 
     def _push_map(self):
         from PyQt5.QtWidgets import QFileDialog
@@ -2207,6 +2384,22 @@ class MapTab(QWidget):
         self._raw_smap = raw
         self._refresh_map_props()
 
+    @staticmethod
+    def _edit_btn_style(active):
+        # green filled when editing (mirrors the Seize/Pause colored toggles)
+        if active:
+            return ("QPushButton{background:#16a34a;color:#fff;font-weight:bold;"
+                    "border:2px solid #14532d;border-radius:4px;"
+                    "padding:3px 12px;}")
+        return ""
+
+    def _set_nonedit_controls(self, enabled):
+        """Enable/disable everything else so Edit is the only active mode:
+        no Pull/Push, no navigation, no mapping, no relocate/jog while editing."""
+        for w in (self.pull_map, self.push_map, self.nav_path, self.nav_free,
+                  self.map_start, self.reloc_mode, self.jog_mode):
+            w.setEnabled(enabled)
+
     def _set_edit_mode(self, on):
         if on:
             if not self._raw_smap:
@@ -2220,6 +2413,7 @@ class MapTab(QWidget):
             self._move_gesture = False
             self.jog_mode.setChecked(False)
             self.reloc_mode.setChecked(False)
+            self._set_nonedit_controls(False)   # lock out non-edit actions
             self.view.edit_mode = True
             self.view.edit_selected = None
             for b in (self.tool_select, self.tool_node, self.tool_path,
@@ -2227,6 +2421,8 @@ class MapTab(QWidget):
                 b.setEnabled(True)
             self.tool_select.setChecked(True)
             self.view.edit_tool = "select"
+            self.edit_mode.setText("Exit Edit")
+            self.edit_mode.setStyleSheet(self._edit_btn_style(True))
             self._refresh_edit_view()           # populate edit_edges (links) now
             self.view.setFocus()
             self.hint.setText("EDIT — pick Node (click to add) or Path "
@@ -2278,6 +2474,9 @@ class MapTab(QWidget):
             self._sel_node = None
             self.view.edit_selected = None
             self.view.edit_sel_edge = None
+            self._set_nonedit_controls(True)    # restore non-edit actions
+            self.edit_mode.setText("Edit")
+            self.edit_mode.setStyleSheet(self._edit_btn_style(False))
             self._refresh_map_props()
             self._undo_stack.clear()
             self._redo_stack.clear()
@@ -2474,9 +2673,96 @@ class MapTab(QWidget):
             else:
                 w.setEnabled(on)
 
+    # -- multi-selection batch editing ------------------------------------
+
+    def on_selection_changed(self, nodes, edges):
+        """Route multi-selection: 1 -> single panel, >1 -> batch panel."""
+        edges = [tuple(e) for e in edges]
+        if len(nodes) > 1:
+            self._show_batch("node", nodes, [])
+        elif len(nodes) == 1 and not edges:
+            self.batch_box.setVisible(False)
+            self.on_node_selected(nodes[0])
+        elif len(edges) > 1:
+            self._show_batch("edge", [], edges)
+        elif len(edges) == 1 and not nodes:
+            self.batch_box.setVisible(False)
+            self.on_edge_selected(*edges[0])
+        else:
+            self.node_box.setVisible(False)
+            self.edge_box.setVisible(False)
+            self.batch_box.setVisible(False)
+
+    def _show_batch(self, kind, nodes, edges):
+        from PyQt5.QtWidgets import QLineEdit
+        self.node_box.setVisible(False)
+        self.edge_box.setVisible(False)
+        while self.batch_form.count():
+            w = self.batch_form.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self._batch_kind = kind
+        self._batch_nodes = list(nodes)
+        self._batch_edges = list(edges)
+        self._batch_widgets = {}
+        if kind == "edge":
+            self.batch_box.setTitle("Batch — %d paths" % len(edges))
+            specs = [("direction", "enum"), ("movestyle", "int"),
+                     ("maxspeed", "double"), ("holdDir", "double")]
+        else:
+            self.batch_box.setTitle("Batch — %d nodes" % len(nodes))
+            specs = [("type", "class"), ("angle", "double")]
+        for r, (key, kind2) in enumerate(specs):
+            chk = QCheckBox(key)
+            self.batch_form.addWidget(chk, r, 0)
+            if kind2 == "enum":
+                w = QComboBox()
+                w.addItems(["forward", "backward"])
+            elif kind2 == "class":
+                w = QComboBox()
+                w.addItems(["LandMark", "LocationMark", "ChargePoint",
+                            "ParkPoint"])
+            else:
+                w = QLineEdit()
+                w.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.batch_form.addWidget(w, r, 1)
+            self._batch_widgets[key] = (chk, w, kind2)
+        self.batch_box.setVisible(True)
+
+    def _apply_batch(self):
+        if not self._edit_smap or not self._batch_kind:
+            return
+        for key, (chk, w, kind2) in self._batch_widgets.items():
+            if not chk.isChecked():
+                continue
+            try:
+                if self._batch_kind == "edge":
+                    typ = "int" if kind2 in ("enum", "int") else "double"
+                    if kind2 == "enum":
+                        value = w.currentIndex()
+                    elif kind2 == "int":
+                        value = int(float(w.text()))
+                    else:
+                        value = float(w.text())
+                    for a, b in self._batch_edges:
+                        smap_add_edge_prop(self._edit_smap, a, b, key, typ, value)
+                        smap_add_edge_prop(self._edit_smap, b, a, key, typ, value)
+                else:                            # node batch
+                    for name in self._batch_nodes:
+                        if key == "type":
+                            smap_set_station_class(self._edit_smap, name,
+                                                   w.currentText())
+                        elif key == "angle":
+                            smap_set_station_dir(self._edit_smap, name,
+                                                 math.radians(float(w.text())))
+            except ValueError:
+                continue
+        self._refresh_edit_view()
+
     def on_node_selected(self, name):
         """Populate (or hide) the right-side node property panel."""
         smap = self._cur_smap()
+        self.batch_box.setVisible(False)        # single select hides batch
         if not name or not smap:
             self._sel_node = None
             self.node_box.setVisible(False)
@@ -2552,6 +2838,7 @@ class MapTab(QWidget):
         """Populate (or hide) the right-side path panel. Each direction
         (a->b, b->a) is a separate curve with its own attributes."""
         smap = self._cur_smap()
+        self.batch_box.setVisible(False)        # single select hides batch
         if not a or not b or not smap:
             self._sel_edge = None
             self.edge_box.setVisible(False)
@@ -2677,7 +2964,11 @@ class MapTab(QWidget):
                 "The robot switches to this edited map — make sure it is safe.",
                 QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
             self.worker.request_push_map(self._edit_smap)
-            self.hint.setText("edited map pushed (4010)")
+            self.hint.setText("edited map pushed (4010) — leaving edit mode")
+            # the pushed map is now authoritative: commit it so leaving edit
+            # mode doesn't re-prompt about "unsaved edits", then exit edit mode
+            self._raw_smap = self._edit_smap
+            self.edit_mode.setChecked(False)
 
     def _on_click(self, station_id):
         # show the clicked node's properties (read-only unless in edit mode)
@@ -3099,6 +3390,9 @@ class ModelView(QWidget):
 
     WHEEL = QColor("#111418")           # tyre (dark)
 
+    # click on a drawn element -> select it: kind in {chassis, laser, wheel}
+    element_clicked = pyqtSignal(str, int)
+
     def __init__(self):
         super().__init__()
         self.geom = {}
@@ -3125,21 +3419,61 @@ class ModelView(QWidget):
         self.selected = None
         self.update()
 
-    def paintEvent(self, _ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), self.BG)
+    def _transform(self):
+        """Shared geometry + robot-frame->screen mapping (used by paint and
+        by click hit-testing so they never diverge)."""
         head = self.geom.get("head") or 0.5
         tail = self.geom.get("tail") or 0.5
         width = self.geom.get("width") or 0.5
         rot = self.geom.get("rot_radius") or max(head, tail, width / 2)
-
         cx, cy = self.width() / 2, self.height() / 2
         span = max(rot * 2.3, 0.1)
         scale = 0.9 * min(self.width(), self.height()) / span
 
         def to_s(rx, ry):               # robot frame (x fwd, y left) -> screen
             return (cx - ry * scale, cy - rx * scale)   # +x up, +y left
+        return head, tail, width, rot, cx, cy, scale, to_s
+
+    def mousePressEvent(self, ev):
+        """Click a drawn element -> emit element_clicked so the tab selects it.
+        Priority: wheels (small, on top) -> chassis body -> laser sectors."""
+        from PyQt5.QtGui import QPainterPath
+        pt = QPointF(ev.x(), ev.y())
+        head, tail, width, rot, cx, cy, scale, to_s = self._transform()
+        # wheels first (smallest, drawn on top of the chassis)
+        for j, wh in enumerate(self.wheels):
+            sx, sy = to_s(wh.get("x") or 0.0, wh.get("y") or 0.0)
+            if math.hypot(pt.x() - sx, pt.y() - sy) <= 16:
+                self.element_clicked.emit("wheel", j)
+                return
+        # chassis body (solid rectangle)
+        hw = width / 2
+        chassis = QPolygonF([QPointF(*to_s(*a)) for a in
+                             ((head, hw), (head, -hw), (-tail, -hw), (-tail, hw))])
+        if chassis.containsPoint(pt, Qt.OddEvenFill):
+            self.element_clicked.emit("chassis", 0)
+            return
+        # laser sectors (background fans, click the part outside the chassis)
+        for i, la in enumerate(self.lasers):
+            yaw = math.radians(la.get("yaw") or 0.0)
+            amin = la.get("minAngle", -130.0) or -130.0
+            amax = la.get("maxAngle", 130.0) or 130.0
+            r = rot * 0.55 * scale
+            sxx, syy = to_s(la.get("x") or 0.0, la.get("y") or 0.0)
+            start = math.degrees(yaw) + 90 + amin
+            path = QPainterPath()
+            path.moveTo(sxx, syy)
+            path.arcTo(QRectF(sxx - r, syy - r, 2 * r, 2 * r), start, amax - amin)
+            path.closeSubpath()
+            if path.contains(pt):
+                self.element_clicked.emit("laser", i)
+                return
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), self.BG)
+        head, tail, width, rot, cx, cy, scale, to_s = self._transform()
 
         # rotation-radius dashed circle
         p.setPen(QPen(self.RING, 1, Qt.DashLine))
@@ -3234,9 +3568,10 @@ class ModelTab(QWidget):
         self.name.setStyleSheet("font-weight:bold;")
         bar.addWidget(self.name)
 
-        # left: device list (chassis + lasers)
+        # left: device list (chassis + lasers). Fixed width so the centre
+        # view never resizes when the selection changes.
         self.tree = QListWidget()
-        self.tree.setMaximumWidth(200)
+        self.tree.setFixedWidth(190)
         self.tree.currentRowChanged.connect(self._on_select)
 
         # centre: graphical model view
@@ -3249,7 +3584,9 @@ class ModelTab(QWidget):
         self._prop_inner = QWidget()
         self._prop_inner.setLayout(self.prop)
         self.prop_box = QGroupBox("Property window")
-        self.prop_box.setMinimumWidth(240)
+        # fixed width: the panel must not grow/shrink with the longest label
+        # (e.g. "useForLocalization:") or the centre view would rescale
+        self.prop_box.setFixedWidth(300)
         pbl = QVBoxLayout(self.prop_box)
         pbl.setContentsMargins(4, 4, 4, 4)
         pbl.addWidget(self._prop_inner)
@@ -3272,7 +3609,18 @@ class ModelTab(QWidget):
         self.btn_load.clicked.connect(self._load_file)
         self.btn_save.clicked.connect(self._save_file)
         self.btn_apply.clicked.connect(self._apply)
+        self.view.element_clicked.connect(self._on_view_click)
         # btn_download is wired by MainWindow (needs the worker)
+
+    def _on_view_click(self, kind, idx):
+        """A click on the drawing selects the matching device-list row."""
+        if kind == "chassis":
+            row = 0
+        elif kind == "laser":
+            row = 1 + idx
+        else:                                   # wheel
+            row = 1 + len(self._lasers) + idx
+        self.tree.setCurrentRow(row)            # -> _on_select updates the panel
 
     # -- data in --------------------------------------------------------------
 

@@ -234,6 +234,7 @@ class SimRobot:
                 rnc.API_LOADED_MAP: self._h_loaded_map,
                 rnc.API_DOWNLOAD_MAP: self._h_download_map,
                 rnc.API_UPLOAD_MAP: self._h_upload_map,
+                rnc.API_SWITCH_MAP: self._h_switch_map,
                 rnc.API_OPEN_LOOP: self._h_motion,
                 rnc.API_STOP_MOTION: self._h_stop_motion,
                 rnc.API_SLAM_START: self._h_slam_start,
@@ -597,6 +598,16 @@ class SimRobot:
                                    for a in self.stations}
         self.log("[sim] map pushed and stored (4010): %s (%d stations)"
                  % (self.map_name, len(self.stations)))
+        return {"ret_code": 0}
+
+    def _h_switch_map(self, data):
+        """Switch active map (2022). The sim's stored map IS its active map, so
+        this succeeds if the requested name matches the stored one."""
+        name = data.get("map_name")
+        if name and name != self.map_name:
+            return {"ret_code": 1,
+                    "err_msg": "no such map: %s" % name}
+        self.log("[sim] active map switched (2022): %s" % self.map_name)
         return {"ret_code": 0}
 
     def _h_download_map(self, data):

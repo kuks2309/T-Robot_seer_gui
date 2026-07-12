@@ -1,0 +1,84 @@
+# 개발 기록 — 2026-07-13
+
+맵 편집기 다중 선택 + 일괄 속성 편집, 편집 후 goto 실패(활성 맵 미전환) 수정.
+
+## 맵 편집기 — 다중 선택 및 일괄 편집
+
+사용자 요청: "컨트롤 누른체로 선 클릭으로 다중 선 선택 / 다중 노드 선택 / 거기서 속도 같은 속성 한번에 다 바꾸기", 제약 "노드랑 경로 둘다 선택되는일이 없어야함".
+
+### 선택 메커니즘 (MapView)
+
+- `edit_sel_nodes`(set) / `edit_sel_edges`(set) 두 개의 선택 집합.
+- `_toggle_sel_node` / `_toggle_sel_edge` — 각각 상대 집합을 먼저 비운다(상호 배타). 노드와 경로가 동시에 선택되는 일이 없음.
+- Ctrl+클릭: 노드/경로 토글 추가. 박스 드래그(select 툴): 드래그 범위에 **완전히 포함된** 경로만 선택(부분 포함 제외). Ctrl+박스는 기존 선택에 합집합.
+- Delete: 선택된 노드/경로 일괄 삭제. Escape: 선택 해제.
+- paint: 다중 선택 노드는 하이라이트 링, 다중 선택 경로는 하이라이트 선으로 표시.
+- 선택 변경 시 `selection_changed(nodes, edges)` 시그널 emit.
+
+### 일괄 편집 패널 (MapTab)
+
+- `on_selection_changed` 라우팅: 노드 1개 → 단일 노드 패널, 노드 >1 → 노드 일괄 패널, 경로 1개 → 단일 경로 패널, 경로 >1 → 경로 일괄 패널.
+- `_show_batch` — 종류별 속성마다 enable 체크박스 + 값 위젯 생성.
+  - 경로: direction(forward/backward), movestyle, maxspeed, holdDir.
+  - 노드: type(class), angle.
+- `_apply_batch` — 체크된 속성만 선택된 모든 대상에 적용. 경로는 양방향(a→b, b→a) 모두 기록.
+
+### 검증
+
+- `test_seer_gui.py::MultiSelectBatchTest` 6종 추가:
+  - 경로 선택 시 노드 선택 해제 / 노드 선택 시 경로 선택 해제(상호 배타)
+  - 경로 일괄 maxspeed 양방향 적용
+  - 미체크 속성은 무시(기본값 유지)
+  - 노드 일괄 angle 적용
+  - 라우팅(다중→일괄 패널, 단일→숨김)
+- 전체 90개 통과.
+
+> 참고: 개발 중 스모크 테스트에서 maxspeed 미적용으로 보였던 것은 `_apply_batch` 버그가 아니라, 테스트 하네스에서 `edit_mode.setChecked(True)` 가 수동 할당한 `_edit_smap` 을 덮어쓴 하네스 문제였음. 실제 GUI 흐름(edit 체크 → `_edit_smap` 세팅 → 선택 → 일괄 적용)에서는 정상 동작.
+
+## 편집 후 goto 실패 수정 — 활성 맵 전환(2022)
+
+- 증상: 노드를 편집·추가하고 Apply/Push(4010) 후 새 노드로 goto 시 "can not find target id LMx" 실패.
+- 원인: 4010(upload)은 맵을 **저장만** 하고 로봇의 활성(로드된) 맵을 바꾸지 않음.
+- 수정: push_map 워커 핸들러에서 4010 성공 후 `switch_map`(2022, control 포트, `{"map_name": ...}`)을 호출해 활성 맵 전환 → `_load_map` 재로드.
+- SIL: `robokit_sim._h_switch_map` 추가(2022 디스패치), 없는 맵 이름이면 ret_code 1.
+- 클라이언트: `robokit_client.API_SWITCH_MAP = 2022`, `switch_map(map_name)` 추가.
+
+## UI/UX 개선 및 버그 수정 (동일 세션 후속 작업)
+
+### 맵 뷰 — 상호작용 수정
+
+- **플레인 클릭 시 속성 미표시 수정**: 노드/경로를 그냥 클릭하면 속성 패널이 안 뜨고 Ctrl+클릭해야만 떴음. 원인은 `_select()`가 패널을 띄운 직후 잉여 `_emit_selection()`이 빈 `selection_changed([], [])`를 emit해 `on_selection_changed` else 분기가 패널을 즉시 숨긴 것. 단일 클릭 경로에서 잉여 emit 제거 + `on_node_selected`/`on_edge_selected` 시작부에 `batch_box` 숨김 추가.
+- **휠 줌 방향 반전**: 휠 다운 = 줌인, 휠 업 = 줌아웃 (`wheelEvent`).
+- **편집 진입 시 줌 초기화 수정**: `resizeEvent`가 무조건 `fit()`을 호출 → edit 켜면 우측 패널로 레이아웃이 바뀌며 리사이즈 → 줌 리셋. `_fitted` 플래그 도입해 **최초 1회만 자동 fit**, 이후 리사이즈는 사용자 줌/이동 유지. `set_map(refit=True)`(새 맵 로드)은 여전히 재fit. `fit()`에 크기 유효성 가드 추가.
+
+### Jog 정지 로그 스팸 수정
+
+- 증상: "jog stop (2000)" 로그가 조작과 무관하게 자주 뜸.
+- 원인: `stop_jog()`가 무조건 `_jog="stop"`으로 설정 → 포커스 아웃/탭 전환/키 릴리스/모드 해제 4개 호출부마다 실제 jog 여부와 무관하게 2000 전송+로그.
+- 수정: `stop_jog()`가 **실제 jog 중(`_jog`가 속도 튜플)일 때만** 정지 요청. 워커 한 곳 수정으로 4개 호출부 모두 커버, 안전 동작(활성 jog는 포커스 상실 시 정지) 유지.
+
+### Push/Pull 및 맵 반영
+
+- **버튼 순서**: Push Map → Pull Map 순으로 변경.
+- **Pull Map = 받아오기 + 저장 + 화면 반영**: 기존엔 파일 저장만 했음. 워커 pull 핸들러에서 다운로드한 smap을 파싱해 `map_loaded` emit → 화면 재그리기. 이미 받은 smap 재사용(4011 중복 호출 없음).
+
+### Edit 모드 강화
+
+- **다른 컨트롤 차단**: edit 진입 시 Pull/Push/Path Nav/Free Nav/Start Mapping/Relocate/Jog 비활성화, 해제 시 복구 (`_set_nonedit_controls`).
+- **Apply 후 edit 모드 자동 해제**: Apply(Push)로 로봇에 올린 뒤 `_raw_smap=_edit_smap` 커밋 → "저장 안 된 편집" 재확인 없이 edit 모드 종료.
+- **Edit를 색상 토글 버튼으로**: 체크박스 → 체크형 버튼. 활성 시 초록색(`_edit_btn_style`), 텍스트 `Edit ↔ Exit Edit` 토글, 버튼 크기 확대(높이 34, 너비 96).
+- **S/N/P/D 도구 팔레트 이동**: 맵 왼쪽 세로 배치 → 편집 행 Apply 뒤로 이동(사이 28px 간격). 맵 뷰가 그만큼 넓어짐.
+
+### Model 탭
+
+- **그림 클릭으로 선택**: `ModelView`에 클릭 히트테스트 추가 → `element_clicked(kind, idx)` emit → `ModelTab._on_view_click`이 좌측 리스트 해당 행 선택. 우선순위 휠 → chassis 본체 → 레이저 섹터. paint와 히트테스트가 `_transform()` 좌표변환 공유, 레이저는 그릴 때와 동일한 `arcTo` 각도로 `QPainterPath.contains()` 판정.
+- **클릭 시 모델 크기 변동 수정**: 선택 항목에 따라 속성 패널 라벨 길이(예: `useForLocalization:`)가 달라져 패널 폭이 변동 → 가운데 뷰 폭이 흔들려 `min(폭,높이)` 기반 스케일이 바뀜. 속성 패널(고정 300px)·좌측 리스트(고정 190px) 폭 고정으로 해결.
+
+### 검증
+
+- 회귀 테스트 추가(단일 클릭 패널 표시, 줌 유지, jog idle 정지 안 함, Pull 화면 반영, edit 컨트롤 차단/복구, Apply 후 모드 해제, Edit 토글 버튼, 모델 클릭 선택, 패널 고정폭 등).
+- 전체 **105개 통과**.
+
+## 실행 방법
+
+`usage/README.md` 참조.
