@@ -80,12 +80,38 @@ class RobotWorker(QThread):
     lasers_raw = pyqtSignal(list)                 # raw 1009 lasers for calib
     error = pyqtSignal(str)
 
+    # Commands that drive or reconfigure the robot. The robot only enforces its
+    # control lock when SOMEONE holds it (an unlocked robot lets anyone drive),
+    # so this is OUR policy: we refuse to command a robot we have not seized.
+    # Gated here in the worker -- not just on the buttons -- because keyboard
+    # jog and map clicks would otherwise slip past a disabled button.
+    #
+    # "estop" is deliberately NOT in this set: STOPPING is always the safe
+    # direction, and a big red EMERGENCY STOP that silently does nothing is
+    # worse than no button at all. Accidental stops are handled by a confirm
+    # dialog in the UI, not by disabling the stop. RELEASING the e-stop (making
+    # the robot movable again) IS gated -- see _estop_needs_control().
+    #
+    # NOT gated: seize/release/reconnect/refresh and the read-only fetches
+    # (pull_map, download_model, status polls).
+    NEEDS_CONTROL = frozenset((
+        "goto", "free_goto", "goto_list", "cancel", "pause", "resume",
+        "reloc", "apply_model", "apply_calib_rear", "push_map",
+        "start_mapping", "stop_mapping",
+    ))
+
+    @staticmethod
+    def _estop_needs_control(engage):
+        """Stopping is free; un-stopping (letting it move again) needs control."""
+        return not engage
+
     def __init__(self, ip, ports=None, poll=0.2, nick_name="jsy-ui"):
         super().__init__()
         self._ip = ip
         self._ports = ports
         self._poll = poll
         self._nick = nick_name
+        self._has_control = False    # do we hold the robot's control lock?
         self._cmds = queue.Queue()
         self._stop = False
         self._show_laser = False
@@ -201,7 +227,11 @@ class RobotWorker(QThread):
             self.battery.emit(client.battery())
             self.reloc.emit(client.reloc_status() or 0)
             self.estop.emit(client.estop_status())
-            self.control.emit(client.control_owner())
+            owner = client.control_owner()
+            # authoritative: the robot says who holds the lock (1060)
+            self._has_control = (bool(owner.get("locked"))
+                                 and owner.get("nick_name") == self._nick)
+            self.control.emit(owner)
             self.robot_info.emit(client.robot_info())
         except (seer.RobokitError, OSError) as exc:
             self._log("status refresh failed: %s" % exc)
@@ -396,6 +426,11 @@ class RobotWorker(QThread):
                         self._log("jog stop (2000)")
                     except (seer.RobokitError, OSError) as exc:
                         self._log("jog stop failed: %s" % exc)
+                elif isinstance(self._jog, tuple) and not self._has_control:
+                    # jog is motion: never command a robot we have not seized
+                    self._jog = None
+                    self._log("jog blocked: no control — press Seize Control first")
+                    self.error.emit("no control — press Seize Control first")
                 elif isinstance(self._jog, tuple):
                     vx, vy, w = self._jog
                     try:
@@ -406,6 +441,19 @@ class RobotWorker(QThread):
                 try:
                     cmd, arg = self._cmds.get(timeout=self._poll)
                 except queue.Empty:
+                    tick += 1
+                    continue
+                # control gate: we do not command a robot we have not seized.
+                # Engaging the e-stop is exempt (stopping is always safe);
+                # releasing it is not (that makes the robot movable again).
+                gated = (cmd in self.NEEDS_CONTROL
+                         or (cmd == "estop" and self._estop_needs_control(arg)))
+                if gated and not self._has_control:
+                    self._log("%s blocked: no control — press Seize Control first"
+                              % cmd)
+                    self.error.emit(
+                        "no control — press Seize Control first (%s not sent)"
+                        % cmd)
                     tick += 1
                     continue
                 if cmd == "goto":
@@ -450,10 +498,18 @@ class RobotWorker(QThread):
                 elif cmd == "resume":
                     self._cmd(client, "resume", "nav", 3002)
                 elif cmd == "seize":
-                    self._cmd(client, "seize control", "config",
-                              seer.API_LOCK, {"nick_name": self._nick})
+                    resp = self._cmd(client, "seize control", "config",
+                                     seer.API_LOCK, {"nick_name": self._nick})
+                    # open the gate now instead of waiting for the ~5 s 1060
+                    # poll; that poll stays authoritative and will correct us
+                    if resp.get("ret_code", 0) == 0:
+                        self._has_control = True
                 elif cmd == "release":
-                    self._cmd(client, "release control", "config", seer.API_UNLOCK)
+                    resp = self._cmd(client, "release control", "config",
+                                     seer.API_UNLOCK)
+                    if resp.get("ret_code", 0) == 0:
+                        self._has_control = False
+                        self._jog = None      # cannot keep driving without it
                 elif cmd == "reloc":
                     x, y, angle = arg
                     self._cmd(client, "relocation", "control", seer.API_RELOC,
@@ -1249,6 +1305,7 @@ class MapTab(QWidget):
         self.worker = worker
         self.shared = shared            # {"graph": {...}, "station": "LMx"}
         self._free_nav_warned = False   # Free Nav warns once per app session
+        self._has_control = False       # do we hold the robot's control lock?
         self.view = MapView()
 
         self.speed = QDoubleSpinBox()
@@ -1808,12 +1865,32 @@ class MapTab(QWidget):
                     "padding:3px 12px;}")
         return ""
 
-    def _set_nonedit_controls(self, enabled):
-        """Enable/disable everything else so Edit is the only active mode:
-        no Pull/Push, no navigation, no mapping, no relocate/jog while editing."""
-        for w in (self.pull_map, self.push_map, self.load_map, self.nav_path,
-                  self.nav_free, self.map_start, self.reloc_mode, self.jog_mode):
-            w.setEnabled(enabled)
+    def set_has_control(self, on):
+        """Told by the robot's 1060 lock status whether WE hold control."""
+        self._has_control = bool(on)
+        self._refresh_enabled()
+
+    def _refresh_enabled(self):
+        """Single source of truth for which commands are usable.
+
+        Two independent gates:
+          - Edit mode locks out the other modes (one mode at a time).
+          - Commanding the robot also needs the control lock. The worker
+            refuses these commands anyway; disabling the buttons just makes
+            the REASON visible instead of silently dropping the command.
+        Read-only actions (Pull/Load map) never need control.
+        """
+        editing = self.edit_mode.isChecked()
+        for w in (self.pull_map, self.load_map):        # read-only
+            w.setEnabled(not editing)
+        allow = (not editing) and self._has_control     # commands the robot
+        for w in (self.push_map, self.nav_path, self.nav_free,
+                  self.map_start, self.reloc_mode, self.jog_mode):
+            w.setEnabled(allow)
+        self.edit_apply.setEnabled(editing and self._has_control)
+        if not self._has_control:
+            self.hint.setText("no control — press Seize Control to command "
+                              "the robot")
 
     def _set_edit_mode(self, on):
         if on:
@@ -1828,16 +1905,17 @@ class MapTab(QWidget):
             self._move_gesture = False
             self.jog_mode.setChecked(False)
             self.reloc_mode.setChecked(False)
-            self._set_nonedit_controls(False)   # lock out non-edit actions
             self.view.edit_mode = True
             self.view.edit_selected = None
             for b in (self.tool_select, self.tool_node, self.tool_path,
-                      self.tool_delete, self.edit_save, self.edit_apply):
-                b.setEnabled(True)
+                      self.tool_delete, self.edit_save):
+                b.setEnabled(True)      # editing itself never needs control;
+            #                             Apply (Push) does -> _refresh_enabled
             self.tool_select.setChecked(True)
             self.view.edit_tool = "select"
             self.edit_mode.setText("Exit Edit")
             self.edit_mode.setStyleSheet(self._edit_btn_style(True))
+            self._refresh_enabled()             # final word on what is usable
             self._refresh_edit_view()           # populate edit_edges (links) now
             self.view.setFocus()
             self.hint.setText("EDIT — pick Node (click to add) or Path "
@@ -1889,7 +1967,7 @@ class MapTab(QWidget):
             self._sel_node = None
             self.view.edit_selected = None
             self.view.edit_sel_edge = None
-            self._set_nonedit_controls(True)    # restore non-edit actions
+            self._refresh_enabled()             # restore what is allowed
             self.edit_mode.setText("Edit")
             self.edit_mode.setStyleSheet(self._edit_btn_style(False))
             self._refresh_map_props()
@@ -2974,6 +3052,7 @@ class ModelTab(QWidget):
     def __init__(self):
         super().__init__()
         self._model = None                        # currently loaded model dict
+        self._has_control = False                 # uploading (4200) needs it
         self._geom = {}
         self._lasers = []
         self._wheels = []
@@ -3057,7 +3136,14 @@ class ModelTab(QWidget):
         self.name.setText("Model name: %s" % model.get("model", "-"))
         self.on_geometry(chassis_geometry(model))
         self._rebuild_tree()
-        self.btn_apply.setEnabled(True)
+        self.btn_apply.setEnabled(self._has_control)
+
+    def set_has_control(self, on):
+        """Uploading a model (4200) reconfigures the robot -> needs control."""
+        self._has_control = bool(on)
+        self.btn_apply.setEnabled(bool(self._model) and self._has_control)
+        self.btn_apply.setToolTip("" if self._has_control
+                                  else "press Seize Control first")
 
     def on_geometry(self, geom):
         self._geom = geom or {}
@@ -3299,6 +3385,9 @@ class MainWindow(QMainWindow):
         self.model_tab.apply_requested.connect(self.worker.request_apply_model)
         self.model_tab.btn_download.clicked.connect(self._download_model)
         w.error.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        # start locked down: we hold no control until the robot's 1060 poll (or
+        # a successful Seize) says otherwise
+        self._apply_control_gate()
         w.start()
 
     def _download_model(self):
@@ -3357,7 +3446,25 @@ class MainWindow(QMainWindow):
                 "QPushButton:hover{background:#ef4444;}")
 
     def _toggle_estop(self):
-        self.estop_on = not self.estop_on
+        engaging = not self.estop_on
+        if engaging and not self.have_control:
+            # STOPPING never needs control -- but confirm, so a stray click
+            # cannot halt an operation someone else is deliberately driving.
+            if QMessageBox.question(
+                    self, "Emergency stop without control",
+                    "You do NOT hold control of this robot — someone else may "
+                    "be driving it deliberately.\n\n"
+                    "Send the EMERGENCY STOP anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No) != QMessageBox.Yes:
+                return
+        if not engaging and not self.have_control:
+            # RELEASING makes the robot movable again: only the controller may
+            self.statusBar().showMessage(
+                "cannot release the emergency stop without control — "
+                "press Seize Control first", 6000)
+            return
+        self.estop_on = engaging
         if self.estop_on:
             # disarm jog too: while estopped the GUI must not command any
             # motion, so a re-pressed key cannot re-arm the jog into 2010
@@ -3424,6 +3531,22 @@ class MainWindow(QMainWindow):
             self.have_control = False
             self.btn_control.setText("Seize Control")
             self.btn_control.setStyleSheet("")
+        self._apply_control_gate()
+
+    def _apply_control_gate(self):
+        """Commanding the robot requires the control lock. The worker refuses
+        these commands regardless; disabling the buttons shows the REASON.
+        EMERGENCY STOP is never disabled -- stopping is always the safe
+        direction, and a red button that silently does nothing is worse than
+        no button. (Releasing the e-stop DOES need control; see _toggle_estop.)
+        """
+        self.map_tab.set_has_control(self.have_control)
+        self.model_tab.set_has_control(self.have_control)
+        self.btn_pause.setEnabled(self.have_control)
+        self.btn_cancel.setEnabled(self.have_control)
+        for b in (self.btn_pause, self.btn_cancel):
+            b.setToolTip("" if self.have_control
+                         else "press Seize Control first")
 
     def _on_control_status(self, c):
         """Authoritative sync from the robot's reported control lock (1060)."""

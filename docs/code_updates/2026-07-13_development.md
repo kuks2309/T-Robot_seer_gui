@@ -164,6 +164,47 @@
 
 **UI 와 로직은 항상 분리한다.** 순수 로직(Qt 불필요)은 `seer_core/` 에 작성하고, `seer_gui.py` 에는 Qt(위젯·`RobotWorker`·시그널)만 둔다. 판단 기준: *그 함수에 Qt 가 필요한가?* 아니면 `seer_core`.
 
+## 제어권 게이트 — Seize 하지 않은 로봇에 명령하지 않는다
+
+### 왜
+
+로봇은 **누군가 락을 쥐고 있을 때만** 제어권을 강제한다. 아무도 안 쥐면 누구나 운전 가능하다(SIL 의 `test_unlocked_robot_still_accepts_motion` 이 이를 명시). 따라서 "Seize 를 눌러야만 명령이 나간다"는 **로봇 규격이 아니라 우리 GUI 의 정책**이다.
+
+### 정책
+
+| 동작 | 제어권 |
+| --- | --- |
+| **E-STOP 걸기** | **불필요** — 단, 제어권 없이 누르면 **확인창** |
+| **E-STOP 해제** | **필요** |
+| goto / free_goto / task chain / cancel / pause / resume / reloc / jog(2010) / push map / mapping / 모델 업로드 | **필요** |
+| Pull Map · Load Map · 상태 폴링 · Seize/Release | 불필요 (읽기 전용) |
+
+**E-STOP 을 게이트하지 않는 이유** — 피해가 비대칭이다. 멈춰야 할 때 못 멈추면 충돌(되돌릴 수 없음), 안 멈춰도 될 때 멈추면 작업 중단(재개하면 됨). 게다가 빨간 `EMERGENCY STOP` 을 눌렀는데 아무 일도 안 일어나면 조작자는 "멈췄다"고 믿는다 — **버튼이 없는 것보다 위험하다.** 실수 클릭은 확인창으로 막고, 비상 정지 능력은 잃지 않는다. 반대로 **해제**는 로봇을 다시 움직이게 만드는 위험한 방향이므로 제어권자만 할 수 있다.
+
+### 구현
+
+- **워커에 게이트** (`RobotWorker.NEEDS_CONTROL`): 명령 큐의 초크포인트에서 차단. 버튼만 막으면 **키보드 조그·맵 클릭이 새어나간다** (E-STOP 조그 사건에서 배운 교훈) — 조그 재전송 루프도 함께 막는다.
+- 워커가 1060 폴링으로 `_has_control` 을 갱신(권위), seize/release 성공 시 즉시 반영(5 초 대기 없음). release 시 조그도 해제.
+- **UI 는 이유를 보여준다**: `MapTab._refresh_enabled()` 가 단일 판단 지점(편집 모드 ∧ 제어권) — 버튼 비활성화 + 힌트 `no control — press Seize Control to command the robot` + 툴팁. `MainWindow._apply_control_gate()` 가 Pause/Cancel/모델 업로드까지 전파.
+- **E-STOP 버튼은 절대 비활성화하지 않는다.**
+
+### 검증 (SIL, 헤드리스 코드 구동)
+
+| 단계 | 결과 |
+| --- | --- |
+| Seize 전 | Path Nav·Jog·Push Map 비활성, Pull Map·E-STOP 활성, **goto 차단** |
+| Seize 후 | 버튼 활성, **goto 실행** (5,0) → (5,1.01) |
+| E-STOP | 정지 + 조그 자동 해제 |
+| 해제 → Release | 제어권 반납 후 **goto 다시 차단** |
+| 제어권 없이 E-STOP | **확인창** → Yes 시 전송 |
+
+- 전체 **132 개 통과** (기존 125 + `ControlGateTest` 7).
+- 기존 테스트는 제어권 없이 명령 후 도착을 기다려 **행(hang)** 이 났다 → 실사용대로 **Seize 를 먼저** 하도록 수정(`_grant_control` 은 실제로 4005 를 보낸다. 플래그만 세우면 1060 폴링이 덮어쓴다).
+
+### 알려진 한계
+
+- 남이 제어권을 **탈취**하면 최대 5 초(1060 폴링 주기) 동안 모른다. 그 사이 보낸 명령은 로봇이 `ERR_LOCKED` 로 거절한다(SIL 도 동일) — 안전하지만 사용자에겐 에러로만 보인다. 거절 응답 수신 시 즉시 게이트를 닫는 보강은 미적용.
+
 ## 실행 방법
 
 `usage/README.md` 참조.

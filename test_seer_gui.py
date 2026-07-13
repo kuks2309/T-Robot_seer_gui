@@ -16,6 +16,28 @@ from seer_core import client as seer
 from seer_sim import SimRobot, SimServer
 import seer_gui
 
+
+def _grant_control(obj):
+    """Stand in for the user pressing Seize Control.
+
+    The GUI now refuses to command a robot it has not seized (the robot only
+    enforces its lock when someone holds it, so this is our own policy). Tests
+    that drive the robot therefore have to hold control, exactly like a user.
+
+    This really seizes it (4005) rather than just flipping the flag: the ~5 s
+    1060 poll is authoritative and would otherwise reset the flag back to
+    False. The queue is FIFO, so the seize is handled before any command the
+    test enqueues afterwards.
+    """
+    worker = getattr(obj, "worker", obj)
+    worker.request_seize_control()            # 4005 -- not itself gated
+    worker._has_control = True                # ...and before the first poll
+    if hasattr(obj, "have_control"):          # MainWindow
+        obj.have_control = True
+        obj._apply_control_gate()
+    return obj
+
+
 _app = QApplication.instance() or QApplication([])
 
 
@@ -320,6 +342,7 @@ class WorkerSilTest(unittest.TestCase):
         got = {"map": None, "pose": None, "done": None, "path": None}
         worker = seer_gui.RobotWorker("127.0.0.1", ports=self.server.bound,
                                     poll=0.02)
+        _grant_control(worker)
         worker.map_loaded.connect(lambda d: got.__setitem__("map", d))
         worker.pose.connect(lambda x, y, a, s: got.__setitem__("pose", (x, y)))
         worker.nav_path.connect(
@@ -513,6 +536,7 @@ class WorkerMapPushPullTest(unittest.TestCase):
         logs = []
         worker = seer_gui.RobotWorker("127.0.0.1", ports=self.server.bound,
                                     poll=0.02)
+        _grant_control(worker)
         worker.log_line.connect(lambda s: logs.append(s))
         worker.start()
         deadline = time.monotonic() + 5
@@ -591,6 +615,7 @@ class WorkerControlLogTest(unittest.TestCase):
         control = {"v": None}
         worker = seer_gui.RobotWorker("127.0.0.1", ports=self.server.bound,
                                     poll=0.02, nick_name="jsy-ui")
+        _grant_control(worker)
         worker.log_line.connect(lambda s: logs.append(s))
         worker.control.connect(lambda c: control.__setitem__("v", c))
         worker.start()
@@ -712,6 +737,7 @@ class SlamWorkerTest(unittest.TestCase):
         logs = []
         worker = seer_gui.RobotWorker("127.0.0.1", ports=self.server.bound,
                                     poll=0.02)
+        _grant_control(worker)
         worker.log_line.connect(lambda s: logs.append(s))
         worker.slam.connect(lambda s: got.__setitem__("slam", s))
         worker.map_scanned.connect(lambda m: got.__setitem__("map", m))
@@ -816,6 +842,7 @@ class JogKeyboardGuardTest(unittest.TestCase):
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0}).start()
         self.win = seer_gui.MainWindow("127.0.0.1", ports=self.server.bound)
+        _grant_control(self.win)
         self.view = self.win.map_tab.view
 
     def tearDown(self):
@@ -1048,6 +1075,7 @@ class EstopClearsJogTest(unittest.TestCase):
             "status": 0, "control": 0, "nav": 0, "config": 0,
             "other": 0}).start()
         self.win = seer_gui.MainWindow("127.0.0.1", ports=self.server.bound)
+        _grant_control(self.win)
 
     def tearDown(self):
         self.win.worker.stop()
@@ -1074,6 +1102,93 @@ class EstopClearsJogTest(unittest.TestCase):
         self.assertTrue(self.win.estop_on)
         self.assertFalse(self.win.map_tab.jog_mode.isChecked())
         self.assertIsNone(self.win.worker._jog)
+
+
+class ControlGateTest(unittest.TestCase):
+    """We refuse to command a robot we have not seized.
+
+    The robot only enforces its lock when SOMEONE holds it -- an unlocked
+    robot lets anyone drive -- so this gate is our own policy. It lives in the
+    worker, not just on the buttons, because keyboard jog and map clicks would
+    otherwise slip past a disabled button.
+    """
+
+    def setUp(self):
+        self.robot = SimRobot(speed=50.0, reloc_time=0.05, log=_quiet)
+        self.server = SimServer(self.robot, ports={
+            "status": 0, "control": 0, "nav": 0, "config": 0,
+            "other": 0}).start()
+        self.win = seer_gui.MainWindow("127.0.0.1", ports=self.server.bound)
+        # deliberately NOT granting control here
+
+    def tearDown(self):
+        self.win.worker.stop()
+        self.win.worker.wait(2000)
+        self.server.close()
+
+    def _drain(self, seconds=1.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            _app.processEvents()
+            time.sleep(0.02)
+
+    def test_motion_command_not_sent_without_control(self):
+        # _pos_now() is the live pose; robot.x/y only commit on leg completion
+        w = self.win.worker
+        self.assertFalse(w._has_control)
+        start = self.robot._pos_now()
+        w.request_goto("LM3", 0.5, None)
+        self._drain(1.2)
+        self.assertEqual(self.robot._pos_now(), start,
+                         "goto was sent without control")
+        self.assertNotEqual(self.robot.task_status, seer.TASK_RUNNING)
+
+    def test_jog_not_sent_without_control(self):
+        w = self.win.worker
+        w.set_jog(0.2, 0.0, 0.0)
+        self._drain(0.8)
+        self.assertIsNone(w._jog, "jog stayed armed without control")
+
+    def test_command_allowed_after_seizing(self):
+        w = self.win.worker
+        w.request_seize_control()
+        self._drain(0.8)
+        self.assertTrue(w._has_control, "seize did not open the gate")
+        start = self.robot._pos_now()
+        w.request_goto("LM3", 0.5, None)
+        self._drain(1.2)
+        self.assertNotEqual(self.robot._pos_now(), start,
+                            "goto was still blocked after seizing")
+        self.assertEqual(self.robot.task_status, seer.TASK_RUNNING)
+
+    def test_estop_is_never_gated(self):
+        # stopping is always the safe direction; the UI confirms instead
+        self.assertNotIn("estop", seer_gui.RobotWorker.NEEDS_CONTROL)
+        self.assertTrue(seer_gui.RobotWorker._estop_needs_control(False))   # release
+        self.assertFalse(seer_gui.RobotWorker._estop_needs_control(True))   # engage
+
+    def test_estop_engage_without_control_asks_first(self):
+        with mock.patch.object(seer_gui.QMessageBox, "question",
+                               return_value=seer_gui.QMessageBox.No) as q:
+            self.win._toggle_estop()
+        self.assertEqual(q.call_count, 1)          # confirmed, not silent
+        self.assertFalse(self.win.estop_on)        # declined -> not engaged
+
+    def test_estop_release_without_control_refused(self):
+        self.win.estop_on = True                   # someone stopped it
+        self.win._toggle_estop()                   # try to release
+        self.assertTrue(self.win.estop_on,
+                        "released the e-stop without control")
+
+    def test_command_buttons_disabled_without_control(self):
+        m = self.win.map_tab
+        for b in (m.nav_path, m.nav_free, m.jog_mode, m.reloc_mode,
+                  m.push_map, m.map_start, self.win.btn_pause,
+                  self.win.btn_cancel):
+            self.assertFalse(b.isEnabled(), "%s usable without control" % b)
+        self.assertTrue(m.pull_map.isEnabled())    # read-only: always allowed
+        self.assertTrue(m.load_map.isEnabled())
+        self.assertTrue(self.win.btn_estop.isEnabled())   # never disabled
 
 
 class SigintShutdownTest(unittest.TestCase):
@@ -1201,6 +1316,7 @@ class MapEditIntegrationTest(unittest.TestCase):
         self.worker = _FakeWorker()
         self.shared = {"graph": {}, "station": "", "mapview": None}
         self.tab = seer_gui.MapTab(self.worker, self.shared)
+        self.tab.set_has_control(True)      # as if Seize Control were pressed
         raw = {"advancedPointList": [], "advancedCurveList": [],
                "normalPosList": []}
         seer_gui.smap_add_station(raw, "LM1", 0.0, 0.0)
