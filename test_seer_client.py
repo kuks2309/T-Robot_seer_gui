@@ -12,7 +12,7 @@ import struct
 import threading
 import unittest
 
-import seer_client as seer
+from seer_core import client as seer
 
 
 class MockRobot:

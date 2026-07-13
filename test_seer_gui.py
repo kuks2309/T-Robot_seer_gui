@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication
 
-import seer_client as seer
+from seer_core import client as seer
 from seer_sim import SimRobot, SimServer
 import seer_gui
 

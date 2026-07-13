@@ -120,6 +120,50 @@
 
 > 참고: SIL 순간이동 증상은 코드 버그가 아니라 **잔재 시뮬레이터 프로세스**(고속 `--speed` 로 띄운 것이 포트를 점유)에 GUI 가 붙은 것이 원인. 새 시뮬레이터는 `OSError: Address already in use` 로 죽는다. 증상 시 `pgrep -af seer_sim` → `pkill -f seer_sim` 후 재기동.
 
+## 구조 리팩터 — `seer_core/` 추출 (UI / 로직 분리)
+
+### 왜
+
+앞으로 만들 웹 서버(`seer_web_bridge`)가 `seer_gui.py` 의 로직(smap 파싱·경로 계산·좌표 변환)을 **복사해서** 갖게 되면, GUI 를 고칠 때마다 서버를 손으로 따라가야 하고 결국 어긋난다. Qt 와 무관한 순수 로직을 `seer_core/` 로 꺼내 **GUI 와 서버가 같은 것을 import** 하게 만든다 — 로직이 세상에 한 벌만 존재한다. 서버를 만든 뒤에 하면 서버 코드까지 갈아엎어야 하므로 지금 한다.
+
+선례는 TM(`tm_task_manager/services/`) — 이미 로직을 GUI 에서 분리했고 `tm_web_bridge` 가 그 services 를 직접 import 한다. 다만 TM 은 `RobotMotionService` 가 Qt `QObject` 라 **서버가 Qt 를 끌고 들어가야 하는 부채**가 남았다. SEER 는 모듈 레벨 함수 32 개가 Qt 참조 0 건이므로 **PyQt import 가 단 하나도 없는 순수 패키지**로 만들 수 있다 — TM 을 따라가되 그 부채는 물려받지 않는다.
+
+### 무엇을
+
+| 새 모듈 | 내용 | seer_gui.py 원본 |
+| --- | --- | --- |
+| `seer_core/smap.py` | `parse_smap` ~ `smap_toggle_edge` (24개) | 42~414 |
+| `seer_core/model.py` | `lidar_config_from_lasers` ~ `chassis_from_model` (6개) | 415~634 |
+| `seer_core/geometry.py` | `laser_world_points` | 635~671 |
+| `seer_core/routing.py` | `preview_route` | 672~694 |
+| `seer_core/client.py` | 기존 `seer_client.py` 그대로 이동 (수정 0) | — |
+| `seer_core/__init__.py` | 위 전부 re-export + `NAV_STATUS_NAMES` | 38 |
+
+- `install_sigint`, `main`, 모든 클래스(UI·`RobotWorker`)는 Qt 의존이라 `seer_gui.py` 에 남는다.
+- `seer_gui.py` 가 `seer_core` 에서 import 해 re-export → `seer_gui.parse_smap` 같은 기존 참조·테스트가 그대로 동작.
+- `import seer_client as seer` 6곳 → `from seer_core import client as seer` 로 갱신 (최상위 잔재 모듈 없음).
+- 클래스명은 SEER API 공식 명칭 유지(`RobokitClient`/`RobokitError`) — 개명 없음, 따라서 alias 불요.
+
+### 불변 조건 (이 작업의 전부)
+
+- **`seer_core/` 에 PyQt import 0 건.**
+- 함수 시그니처·동작 무변경. 순수 이동이지 리팩터링이 아니다 — 로직 개선·버그 수정 동반 금지.
+
+### 검증
+
+| 항목 | 결과 |
+| --- | --- |
+| 테스트 개수 유지 | **117 통과** (`Ran 117 tests ... OK`) |
+| `seer_core` 에 Qt 참조 | **0 건** |
+| stderr Traceback/KeyError | **0 건** |
+| 함수 32개 원본 대조 | **32/32 바이트 동일** (변경·누락 0) |
+| `import seer_core` 시 PyQt5 로드 | **False** ← 서버가 Qt 를 안 끌고 옴 |
+| 실제 GUI 구동(SIL) | 맵 로드·nav 정상, `seer_gui.parse_smap` 유지 |
+
+### 앞으로의 규칙
+
+**UI 와 로직은 항상 분리한다.** 순수 로직(Qt 불필요)은 `seer_core/` 에 작성하고, `seer_gui.py` 에는 Qt(위젯·`RobotWorker`·시그널)만 둔다. 판단 기준: *그 함수에 Qt 가 필요한가?* 아니면 `seer_core`.
+
 ## 실행 방법
 
 `usage/README.md` 참조.

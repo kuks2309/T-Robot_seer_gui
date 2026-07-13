@@ -20,7 +20,7 @@ from tf_calculator import TFTransform2D, transform_points_2d
 
 # seer_client lives in the parent T-Robot_seer_gui directory
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import seer_client as seer     # noqa: E402
+from seer_core import client as seer     # noqa: E402
 
 
 def _beams_to_points(beams, max_range=40.0):

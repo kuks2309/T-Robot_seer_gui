@@ -24,7 +24,12 @@ import struct
 import threading
 import time
 
-import seer_client as seer
+from seer_core import client as seer
+
+# Robokit API error codes (appendix/003-api-error-code.md)
+ERR_LOCKED = 40020          # "Control seized by another entity"
+ERR_LOCK_REQUIRE = 40400    # "Failed to obtain control"
+ERR_LOCK_RELEASE = 40401    # "Failed to release control"
 
 DEFAULT_MAP = {
     "LM1": (0.0, 0.0),
@@ -96,11 +101,15 @@ class SimRobot:
 
     def __init__(self, stations=None, speed=0.5, reloc_time=1.5,
                  old_rbk=False, log=print, smap=None, map_name="sim_map",
-                 model=None):
+                 model=None, response_delay=0.0):
         # smap: a real SEER map JSON (e.g. loaded from a .smap file); when
         # given, it is served verbatim by 4011 and stations are derived
         # from its advancedPointList.
         # model: a real robot model JSON served verbatim by 1500.
+        # response_delay: seconds to hold each response before sending it.
+        # Widens the send/recv window so concurrency tests can show that one
+        # RobokitClient shared by several threads corrupts its serial matching.
+        self.response_delay = float(response_delay)
         self.smap = smap
         self.model = model
         self.map_name = map_name
@@ -127,9 +136,16 @@ class SimRobot:
 
         self.reloc_status = seer.RELOC_SUCCESS
         self._reloc_done_at = 0.0
-        self.estop = False              # soft emergency stop active
-        self.locked = False             # control lock held
+        self.estop = False              # soft emergency stop (6004) active
+        self.physical_estop = False     # red button on the robot body (1012
+        #                                 'emergency'); tests set it to rehearse
+        #                                 "operator pressed the button"
+        self.locked = False             # control lock (4005) held
         self.owner = ""                 # control owner nick_name
+        self.owner_ip = ""              # control owner IP; the real robot
+        #                                 reports it via 1060 and rejects motion
+        #                                 from anyone else with ERR_LOCKED
+        self._peer_ip = None            # caller of the request being handled
 
         # navigation task state
         self.task_status = 0            # NONE
@@ -212,8 +228,28 @@ class SimRobot:
 
     # -- API handlers ------------------------------------------------------
 
-    def handle(self, api_no, data):
+    def _motion_denied(self):
+        """Reason to refuse a motion command, or None to allow it.
+
+        Mirrors the real robot: a soft e-stop (6004), the physical button
+        (1012 'emergency'), or the control lock held by someone else all
+        refuse motion. peer_ip is None when handle() is called directly (no
+        socket), which leaves the lock unenforced so older tests still pass.
+        """
+        if self.estop or self.physical_estop:
+            return {"ret_code": 0, "err_msg": "emergency stop active",
+                    "_estop": True}
+        if (self.locked and self.owner_ip and self._peer_ip
+                and self.owner_ip != self._peer_ip):
+            self.log("[sim] motion rejected: control held by '%s' (%s)"
+                     % (self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCKED,
+                    "err_msg": "Control seized by another entity"}
+        return None
+
+    def handle(self, api_no, data, peer_ip=None):
         with self.lock:
+            self._peer_ip = peer_ip
             self._tick()
             fn = {
                 seer.API_RELOC: self._h_reloc,
@@ -307,8 +343,9 @@ class SimRobot:
 
     def _h_motion(self, data):
         """Open-loop jog (2010): set a duration-bounded velocity, cancel nav."""
-        if self.estop:
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            return {k: v for k, v in denied.items() if k != "_estop"}
         # issuing open-loop motion cancels any running navigation task
         if self.task_status in (seer.TASK_RUNNING, seer.TASK_SUSPENDED):
             self.x, self.y = self._pos_now()
@@ -367,10 +404,12 @@ class SimRobot:
         return resp
 
     def _h_gotarget(self, data):
-        if self.estop:
-            self.task_status = seer.TASK_FAILED
-            self.log("[sim] goto rejected: emergency stop active")
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            if denied.pop("_estop", False):
+                self.task_status = seer.TASK_FAILED
+                self.log("[sim] goto rejected: emergency stop active")
+            return denied
         if "freeGo" in data:
             # free navigation: drive straight to a world coordinate, ignoring
             # the path graph (3051 freeGo body)
@@ -425,10 +464,12 @@ class SimRobot:
 
     def _h_gotargetlist(self, data):
         """Designated path (3066): walk the given nodes in order, no re-plan."""
-        if self.estop:
-            self.task_status = seer.TASK_FAILED
-            self.log("[sim] task chain rejected: emergency stop active")
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            if denied.pop("_estop", False):
+                self.task_status = seer.TASK_FAILED
+                self.log("[sim] task chain rejected: emergency stop active")
+            return denied
         lst = data.get("move_task_list", [])
         seq = []
         for seg in lst:
@@ -681,26 +722,50 @@ class SimRobot:
         return {"reloc_status": self.reloc_status, "ret_code": 0}
 
     def _h_estop_status(self, _):
-        # sim has no physical e-stop button; only the soft one (6004)
-        return {"emergency": False, "driver_emc": self.estop,
-                "electric": not self.estop, "soft_emc": self.estop,
+        # 'emergency' is the red button on the robot body, distinct from the
+        # soft stop set over the wire by 6004 ('soft_emc'). Only the physical
+        # one is a safety-rated stop; tests drive it via robot.physical_estop.
+        halted = self.estop or self.physical_estop
+        return {"emergency": self.physical_estop, "driver_emc": halted,
+                "electric": not halted, "soft_emc": self.estop,
                 "ret_code": 0}
 
     def _h_lock(self, data):
+        """Preempt control (4005), conservatively: an existing owner is not
+        evicted. The real robot may well preempt silently -- but a bridge
+        written against a refusal survives either behaviour, and one written
+        against silent preemption does not.
+        """
+        nick = data.get("nick_name", "")
+        if self.locked and self.owner_ip and self._peer_ip \
+                and self.owner_ip != self._peer_ip:
+            self.log("[sim] seize by '%s' refused: held by '%s' (%s)"
+                     % (nick, self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCK_REQUIRE,
+                    "err_msg": "Failed to obtain control"}
         self.locked = True
-        self.owner = data.get("nick_name", "")
+        self.owner = nick
+        self.owner_ip = self._peer_ip or ""
         self.log("[sim] control seized by '%s'" % self.owner)
         return {"ret_code": 0}
 
     def _h_unlock(self, _):
+        """Release control (4006): only the holder may release its own lock."""
+        if self.locked and self.owner_ip and self._peer_ip \
+                and self.owner_ip != self._peer_ip:
+            self.log("[sim] release refused: held by '%s' (%s)"
+                     % (self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCK_RELEASE,
+                    "err_msg": "Failed to release control"}
         self.log("[sim] control released by '%s'" % self.owner)
         self.locked = False
         self.owner = ""
+        self.owner_ip = ""
         return {"ret_code": 0}
 
     def _h_control_owner(self, _):
         return {"locked": self.locked, "nick_name": self.owner,
-                "ip": "127.0.0.1" if self.locked else "",
+                "ip": self.owner_ip if self.locked else "",
                 "type": 0xDD if self.locked else 0, "ret_code": 0}
 
 
@@ -740,6 +805,10 @@ class SimServer:
                              daemon=True).start()
 
     def _serve_conn(self, conn):
+        try:
+            peer_ip = conn.getpeername()[0]
+        except OSError:
+            peer_ip = None
         with conn:
             while True:
                 head = self._recv_exact(conn, seer.HEADER_LEN)
@@ -754,10 +823,16 @@ class SimServer:
                     data = json.loads(body) if body else None
                 except ValueError:
                     data = None
-                resp = json.dumps(self.robot.handle(api_no, data)).encode()
-                conn.sendall(struct.pack(
-                    seer.HEADER_FMT, seer.SYNC, seer.VERSION, serial,
-                    len(resp), api_no + 10000, b"\x00" * 6) + resp)
+                resp = json.dumps(
+                    self.robot.handle(api_no, data, peer_ip)).encode()
+                if self.robot.response_delay:
+                    time.sleep(self.robot.response_delay)
+                try:
+                    conn.sendall(struct.pack(
+                        seer.HEADER_FMT, seer.SYNC, seer.VERSION, serial,
+                        len(resp), api_no + 10000, b"\x00" * 6) + resp)
+                except OSError:
+                    return      # client hung up while we held the reply
 
     @staticmethod
     def _recv_exact(conn, n):

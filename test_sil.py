@@ -6,10 +6,11 @@ Runs the real RobokitClient against the time-based seer_sim simulator
 timing: relocation duration, travel time between stations, pause/cancel.
 """
 
+import threading
 import time
 import unittest
 
-import seer_client as seer
+from seer_core import client as seer
 from seer_sim import SimRobot, SimServer
 
 
@@ -120,6 +121,146 @@ class SilOldRbkTest(SilTest):
     def test_confirm_2003_needed(self):
         self.client.relocalize({"isAuto": True}, timeout=10, log=_quiet)
         self.assertEqual(self.robot.reloc_status, seer.RELOC_SUCCESS)
+
+
+class InterlockTest(unittest.TestCase):
+    """The sim refuses motion the way the real robot does, so a bridge can be
+    written against those refusals without a robot on the bench.
+
+    Rehearsed here: the physical e-stop button (1012 'emergency') and the
+    control lock (4005/4006, error 40020 'Control seized by another entity').
+    """
+
+    OTHER_IP = "10.0.0.9"       # stands in for a second machine (e.g. the
+    #                             desktop GUI) holding the control lock
+
+    def setUp(self):
+        self.robot = SimRobot(speed=20.0, reloc_time=0.1, log=_quiet)
+        self.server = SimServer(self.robot,
+                                ports={"status": 0, "control": 0, "nav": 0,
+                                       "config": 0, "other": 0}).start()
+        self.client = seer.RobokitClient("127.0.0.1", timeout=3.0,
+                                         ports=self.server.bound)
+
+    def tearDown(self):
+        self.client.close()
+        self.server.close()
+
+    def _goto(self, station):
+        """Send 3051 only -- goto() would block until arrival."""
+        return self.client.call("nav", seer.API_GOTARGET,
+                                {"id": station, "task_id": "t1",
+                                 "source_id": "SELF_POSITION"})
+
+    # --- physical e-stop (1012 'emergency') ---
+
+    def test_physical_estop_reported_and_blocks_motion(self):
+        self.assertFalse(self.client.estop_status()["emergency"])
+
+        self.robot.physical_estop = True        # operator presses the button
+        self.assertTrue(self.client.estop_status()["emergency"])
+        self.assertFalse(self.client.estop_status()["soft_emc"],
+                         "the red button must not read as a soft (6004) stop")
+
+        self._goto("LM2")
+        self.assertEqual(self.robot.task_status, seer.TASK_FAILED)
+
+    def test_physical_estop_blocks_jog(self):
+        self.robot.physical_estop = True
+        self.client.open_loop(0.3, 0.0, 0.0)
+        self.assertIsNone(self.robot._jog_vel, "jog must not start while the "
+                                               "physical button is pressed")
+
+    # --- control lock (4005/4006/1060) ---
+
+    def test_motion_refused_while_another_entity_holds_control(self):
+        self.robot.locked = True                # the GUI on another machine
+        self.robot.owner = "jsy-ui"
+        self.robot.owner_ip = self.OTHER_IP
+
+        with self.assertRaises(seer.RobokitError) as cm:
+            self._goto("LM2")
+        self.assertIn("40020", str(cm.exception))
+        self.assertEqual(self.robot.task_status, 0, "no task may start")
+
+    def test_seize_refused_while_another_entity_holds_control(self):
+        self.robot.locked = True
+        self.robot.owner = "jsy-ui"
+        self.robot.owner_ip = self.OTHER_IP
+
+        with self.assertRaises(seer.RobokitError):
+            self.client.seize_control("seer-web")
+        self.assertEqual(self.robot.owner, "jsy-ui", "the holder is not evicted")
+
+    def test_release_refused_for_a_lock_we_do_not_hold(self):
+        self.robot.locked = True
+        self.robot.owner = "jsy-ui"
+        self.robot.owner_ip = self.OTHER_IP
+
+        with self.assertRaises(seer.RobokitError):
+            self.client.release_control()
+        self.assertTrue(self.robot.locked, "someone else's lock survives")
+
+    def test_seize_then_motion_is_allowed(self):
+        self.client.seize_control("seer-web")
+        owner = self.client.control_owner()
+        self.assertTrue(owner["locked"])
+        self.assertEqual(owner["nick_name"], "seer-web")
+        self.assertEqual(owner["ip"], "127.0.0.1")
+
+        self._goto("LM2")
+        self.assertEqual(self.robot.task_status, seer.TASK_RUNNING)
+
+        self.client.release_control()
+        self.assertFalse(self.client.control_owner()["locked"])
+
+    def test_unlocked_robot_still_accepts_motion(self):
+        """Nobody holds the lock -> anyone may drive (today's GUI relies on it)."""
+        self._goto("LM2")
+        self.assertEqual(self.robot.task_status, seer.TASK_RUNNING)
+
+
+class SharedClientRaceTest(unittest.TestCase):
+    """One RobokitClient must never be shared across threads.
+
+    RobokitClient keeps one socket per port role and a single `_serial`
+    counter, and `call()` compares the reply against `self._serial` -- the
+    live field, not a local copy. Two threads on one client therefore corrupt
+    each other's request/response matching, and the client's own guard cannot
+    be relied on to catch it.
+
+    This test asserts the corruption *happens*, which is the point: it fixes
+    the constraint the bridge is built on (exactly one worker thread owns the
+    client) as an executable statement rather than a comment, and it proves
+    the detector works -- so a later "the bridge shows zero corruption" test
+    means something.
+    """
+
+    def test_shared_client_is_NOT_thread_safe(self):
+        robot = SimRobot(log=_quiet, response_delay=0.05)
+        server = SimServer(robot, ports={"status": 0, "control": 0,
+                                         "nav": 0}).start()
+        client = seer.RobokitClient("127.0.0.1", timeout=3.0,
+                                    ports=server.bound)
+        errors = []
+
+        def hammer():
+            try:
+                client.call("status", 1004)
+            except Exception as exc:            # noqa: BLE001 - any failure counts
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=hammer) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        client.close()
+        server.close()
+
+        self.assertTrue(errors, "8 threads sharing one client produced no "
+                                "error -- the race detector is broken, so any "
+                                "later 'no corruption' result is meaningless")
 
 
 if __name__ == "__main__":
