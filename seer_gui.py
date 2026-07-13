@@ -19,10 +19,11 @@ signals/queue only.
 
 import math
 import queue
+import signal
 import sys
 import time
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QPointF, QRectF
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPointF, QRectF
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF, QFont, QKeySequence
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                              QDoubleSpinBox, QHBoxLayout, QInputDialog, QLabel,
@@ -31,7 +32,7 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                              QTabWidget, QVBoxLayout, QWidget, QGridLayout,
                              QGroupBox, QShortcut)
 
-import robokit_client as rnc
+import seer_client as seer
 from calibration_tab import CalibrationTab
 
 NAV_STATUS_NAMES = {0: "NONE", 1: "WAITING", 2: "RUNNING", 3: "SUSPENDED",
@@ -818,6 +819,11 @@ class RobotWorker(QThread):
         # jump the queue so an emergency stop is sent before anything else
         with self._cmds.mutex:
             self._cmds.queue.clear()
+        if on:
+            # an estop must also kill a held jog, or the loop would keep
+            # re-sending 2010 right after the 6004 and the robot would only
+            # stop because the firmware rejects it (same as the drop path)
+            self._jog = None
         self._cmds.put(("estop", bool(on)))
 
     def stop(self):
@@ -835,7 +841,7 @@ class RobotWorker(QThread):
             self.estop.emit(client.estop_status())
             self.control.emit(client.control_owner())
             self.robot_info.emit(client.robot_info())
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("status refresh failed: %s" % exc)
 
     def _fetch_model(self, client):
@@ -853,12 +859,12 @@ class RobotWorker(QThread):
             self._log("model downloaded (1500): width=%s head=%s rot_radius=%.2f"
                       % (geom.get("width"), geom.get("head"),
                          geom.get("rot_radius", 0.0)))
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("model file (1500) failed: %s" % exc)
         try:
             cfg = lidar_config_from_lasers(client.laser().get("lasers"))
             self.lidar_config.emit(cfg)
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("lidar config (1009) failed: %s" % exc)
 
     def _load_map(self, client):
@@ -868,7 +874,7 @@ class RobotWorker(QThread):
         try:
             raw = client.download_map(name)
             points, curves, map_stations, graph = parse_smap(raw)
-        except (rnc.RobokitError, ValueError) as exc:
+        except (seer.RobokitError, ValueError) as exc:
             self.error.emit("map download failed (drawing stations only): %s" % exc)
         stations = client.stations() or map_stations  # 1301 is authoritative
         self.map_loaded.emit({"name": name, "points": points, "curves": curves,
@@ -902,14 +908,14 @@ class RobotWorker(QThread):
             if s.get("duration"):
                 leg["duration"] = int(s["duration"])
             segs.append(leg)
-        self._cmd(client, "task chain", "nav", rnc.API_GOTARGETLIST,
+        self._cmd(client, "task chain", "nav", seer.API_GOTARGETLIST,
                   {"move_task_list": segs})
         return seq
 
     def run(self):
         seq = 0
         try:
-            client = rnc.RobokitClient(self._ip, ports=self._ports)
+            client = seer.RobokitClient(self._ip, ports=self._ports)
             self._log("connected to %s" % self._ip)
             try:
                 info = client.robot_info()
@@ -917,13 +923,13 @@ class RobotWorker(QThread):
                 self._log("robot: model=%s name=%s version=%s"
                           % (info.get("model"), info.get("vehicle_id"),
                              info.get("version")))
-            except (rnc.RobokitError, OSError) as exc:
+            except (seer.RobokitError, OSError) as exc:
                 self._log("robot info (1000) failed: %s" % exc)
             self._fetch_model(client)
             self._load_map(client)
             self._log("map loaded")
             self.connected.emit(True)
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("CONNECTION FAILED: %s" % exc)
             self.error.emit("connection failed: %s" % exc)
             self.connected.emit(False)
@@ -953,9 +959,9 @@ class RobotWorker(QThread):
                                           % (i, la.get("install_info"),
                                              la.get("device_info")))
                         self.laser.emit(laser_world_points(pose, lasers))
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("laser query failed: %s" % exc)
-                st = client.call("status", rnc.API_NAV_STATUS)
+                st = client.call("status", seer.API_NAV_STATUS)
                 ts = st.get("task_status", 0)
                 self.nav_status.emit(ts, st.get("target_id", "") or "")
                 # the robot's actual planned path (valid during path nav)
@@ -964,10 +970,10 @@ class RobotWorker(QThread):
                 tgt = st.get("target_id") or ""
                 if tgt and tgt not in path:
                     path = path + [tgt]
-                self.nav_path.emit(path if ts == rnc.TASK_RUNNING else [])
+                self.nav_path.emit(path if ts == seer.TASK_RUNNING else [])
                 if ts != last_status:   # log only transitions, not every poll
                     self._log("nav status = %s" % NAV_STATUS_NAMES.get(ts, ts))
-                    if ts == rnc.TASK_COMPLETED and self._loop_segs:
+                    if ts == seer.TASK_COMPLETED and self._loop_segs:
                         if self._loop_remaining > 0:
                             self._loop_remaining -= 1
                         if self._loop_remaining == 0:
@@ -978,7 +984,7 @@ class RobotWorker(QThread):
                                     else "%d left" % self._loop_remaining)
                             self._log("loop: restarting chain (%s)" % left)
                             seq = self._send_chain(client, self._loop_segs, seq)
-                    if ts in (rnc.TASK_FAILED, rnc.TASK_CANCELED):
+                    if ts in (seer.TASK_FAILED, seer.TASK_CANCELED):
                         if self._loop_segs:
                             self._loop_segs = None
                             self._loop_remaining = 0
@@ -996,7 +1002,7 @@ class RobotWorker(QThread):
                                 or al.get("errors")
                             if alarms:
                                 self._log("  alarms(1050): %s" % alarms)
-                        except (rnc.RobokitError, OSError):
+                        except (seer.RobokitError, OSError):
                             pass
                     last_status = ts
                 # log localization state changes (helps diagnose bad relocation)
@@ -1010,12 +1016,12 @@ class RobotWorker(QThread):
                 if self._mapping and tick % 5 == 0:   # ~1 s while scanning
                     try:
                         self.slam.emit(client.slam_status().get("slam_status", 0))
-                    except (rnc.RobokitError, OSError):
+                    except (seer.RobokitError, OSError):
                         pass
                 if self._calib and tick % 3 == 0:      # raw lasers for calib
                     try:
                         self.lasers_raw.emit(client.laser().get("lasers") or [])
-                    except (rnc.RobokitError, OSError):
+                    except (seer.RobokitError, OSError):
                         pass
                 # open-loop jog: re-send the held velocity each cycle so the
                 # robot's duration-bounded motion keeps going; releasing the
@@ -1026,13 +1032,13 @@ class RobotWorker(QThread):
                     try:
                         client.stop_motion()
                         self._log("jog stop (2000)")
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("jog stop failed: %s" % exc)
                 elif isinstance(self._jog, tuple):
                     vx, vy, w = self._jog
                     try:
                         client.open_loop(vx, vy, w, duration=400)
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("jog failed: %s" % exc)
                         self._jog = None
                 try:
@@ -1049,7 +1055,7 @@ class RobotWorker(QThread):
                         req["max_speed"] = float(speed)
                     if wspeed:
                         req["max_wspeed"] = float(wspeed)
-                    self._cmd(client, "goto", "nav", rnc.API_GOTARGET, req)
+                    self._cmd(client, "goto", "nav", seer.API_GOTARGET, req)
                 elif cmd == "free_goto":
                     seq += 1
                     x, y, theta, speed, wspeed = arg
@@ -1059,7 +1065,7 @@ class RobotWorker(QThread):
                         req["max_speed"] = float(speed)
                     if wspeed:
                         req["max_wspeed"] = float(wspeed)
-                    self._cmd(client, "free goto", "nav", rnc.API_GOTARGET, req)
+                    self._cmd(client, "free goto", "nav", seer.API_GOTARGET, req)
                 elif cmd == "goto_list":
                     segments, loop, count = arg
                     if loop:
@@ -1083,23 +1089,23 @@ class RobotWorker(QThread):
                     self._cmd(client, "resume", "nav", 3002)
                 elif cmd == "seize":
                     self._cmd(client, "seize control", "config",
-                              rnc.API_LOCK, {"nick_name": self._nick})
+                              seer.API_LOCK, {"nick_name": self._nick})
                 elif cmd == "release":
-                    self._cmd(client, "release control", "config", rnc.API_UNLOCK)
+                    self._cmd(client, "release control", "config", seer.API_UNLOCK)
                 elif cmd == "reloc":
                     x, y, angle = arg
-                    self._cmd(client, "relocation", "control", rnc.API_RELOC,
+                    self._cmd(client, "relocation", "control", seer.API_RELOC,
                               {"x": x, "y": y, "angle": angle})
                 elif cmd == "estop":
                     self._cmd(client, "soft e-stop=%s" % arg, "other",
-                              rnc.API_SOFT_ESTOP, {"status": bool(arg)})
+                              seer.API_SOFT_ESTOP, {"status": bool(arg)})
                 elif cmd == "reconnect":
                     client.reconnect()
                     self._log("reconnect: all sockets dropped, "
                               "reconnecting on next poll")
                 elif cmd == "apply_model":
                     resp = self._cmd(client, "apply model", "config",
-                                     rnc.API_UPLOAD_MODEL, arg)
+                                     seer.API_UPLOAD_MODEL, arg)
                     if resp.get("ret_code", 0) == 0:
                         self.model_geometry.emit(chassis_geometry(arg))
                         self.model_loaded.emit(arg)
@@ -1122,7 +1128,7 @@ class RobotWorker(QThread):
                           and _set_model_param(model, "laser", idx, "yaw",
                                                str(yaw_deg))):
                         resp = self._cmd(client, "apply calib", "config",
-                                         rnc.API_UPLOAD_MODEL, model)
+                                         seer.API_UPLOAD_MODEL, model)
                         if resp.get("ret_code", 0) == 0:
                             self.model_loaded.emit(model)
                             self._log("  rear lidar calibrated & uploaded (4200)")
@@ -1148,7 +1154,7 @@ class RobotWorker(QThread):
                     self._log("map refreshed on screen")
                 elif cmd == "push_map":
                     resp = self._cmd(client, "push map", "config",
-                                     rnc.API_UPLOAD_MAP, arg)
+                                     seer.API_UPLOAD_MAP, arg)
                     if resp.get("ret_code", 0) == 0:
                         # 4010 only STORES the map; switch (2022) so the robot's
                         # navigation actually uses it (else new nodes are "not
@@ -1157,7 +1163,7 @@ class RobotWorker(QThread):
                                 or client.loaded_map().get("current_map", ""))
                         if name:
                             sw = self._cmd(client, "switch map", "control",
-                                           rnc.API_SWITCH_MAP,
+                                           seer.API_SWITCH_MAP,
                                            {"map_name": name})
                             if sw.get("ret_code", 0) == 0:
                                 self._log("active map switched (2022): %s"
@@ -1169,13 +1175,13 @@ class RobotWorker(QThread):
                     body = {"slam_type": slam_type, "real_time": real_time}
                     body.update(params)
                     resp = self._cmd(client, "start mapping", "other",
-                                     rnc.API_SLAM_START, body)
+                                     seer.API_SLAM_START, body)
                     if resp.get("ret_code", 0) == 0:
                         self._mapping = True
                         self.slam.emit(slam_type)
                 elif cmd == "stop_mapping":
                     self._mapping = False
-                    self._cmd(client, "end mapping", "other", rnc.API_SLAM_END)
+                    self._cmd(client, "end mapping", "other", seer.API_SLAM_END)
                     self.slam.emit(0)
                     # poll 1025 for the built map (may be empty at first)
                     smap = None
@@ -1184,7 +1190,7 @@ class RobotWorker(QThread):
                             break
                         try:
                             st = client.slam_status(return_resultmap=True)
-                        except (rnc.RobokitError, OSError) as exc:
+                        except (seer.RobokitError, OSError) as exc:
                             self._log("slam status failed: %s" % exc)
                             break
                         rm = st.get("resultmap")
@@ -1201,7 +1207,7 @@ class RobotWorker(QThread):
                         self._log("no scanned map returned")
                 elif cmd == "refresh":
                     self._emit_slow_status(client)
-            except (rnc.RobokitError, OSError) as exc:
+            except (seer.RobokitError, OSError) as exc:
                 self._log("ERROR: %s" % exc)
                 self.error.emit(str(exc))
                 self.msleep(500)
@@ -1874,11 +1880,13 @@ class MapTab(QWidget):
     """
 
     relocate_requested = pyqtSignal(float, float, float)   # x, y, angle(rad)
+    local_map_loaded = pyqtSignal(dict)   # a local .smap file loaded to display
 
     def __init__(self, worker, shared):
         super().__init__()
         self.worker = worker
         self.shared = shared            # {"graph": {...}, "station": "LMx"}
+        self._free_nav_warned = False   # Free Nav warns once per app session
         self.view = MapView()
 
         self.speed = QDoubleSpinBox()
@@ -1911,10 +1919,12 @@ class MapTab(QWidget):
             lambda on: on and self.nav_free.setChecked(False))
         self.nav_free.toggled.connect(
             lambda on: on and self.nav_path.setChecked(False))
-        self.reloc_mode = QCheckBox("Relocate mode")
-        self.reloc_mode.setToolTip("press at the robot's real position and "
-                                   "drag toward its heading, release to "
-                                   "relocate (2002)")
+        self.reloc_mode = QPushButton("Relocate")
+        self.reloc_mode.setCheckable(True)      # colored toggle
+        self.reloc_mode.setToolTip("toggle on, then press at the robot's real "
+                                   "position and drag toward its heading, "
+                                   "release to relocate (2002)")
+        self.reloc_mode.setStyleSheet(self._reloc_btn_style(False))
         self.reloc_mode.toggled.connect(self._set_reloc_mode)
         self.show_laser = QCheckBox("Show laser")
         self.show_laser.setToolTip("overlay the robot's live laser scan (1009)")
@@ -1927,6 +1937,9 @@ class MapTab(QWidget):
         self.push_map = QPushButton("Push Map")
         self.push_map.setToolTip("upload a local .smap file to the robot "
                                  "and apply it (4010)")
+        self.load_map = QPushButton("Load Map")
+        self.load_map.setToolTip("open a local .smap file and display it "
+                                 "(does not upload to the robot)")
         self.map_start = QPushButton("Start Mapping")
         self.map_start.setToolTip("start SLAM map scanning (6100); a mapping-"
                                   "parameters dialog opens, then drive with jog")
@@ -1964,12 +1977,13 @@ class MapTab(QWidget):
         top.addWidget(self.speed)
         top.addWidget(QLabel("max rot:"))
         top.addWidget(self.wspeed)
+        top.addWidget(self.reloc_mode)
         top.addWidget(self.nav_path)
         top.addWidget(self.nav_free)
-        top.addWidget(self.reloc_mode)
         top.addWidget(self.show_laser)
         top.addWidget(self.push_map)
         top.addWidget(self.pull_map)
+        top.addWidget(self.load_map)
         top.addStretch(1)
         top.addWidget(self.map_start)
         top.addWidget(self.map_save)
@@ -2161,8 +2175,12 @@ class MapTab(QWidget):
         lay.addLayout(body, 1)
         self.view.station_clicked.connect(self._on_click)
         self.view.relocate_pose.connect(self.relocate_requested)
+        # one relocate gesture disarms the toggle (single-shot relocate)
+        self.view.relocate_pose.connect(
+            lambda *_: self.reloc_mode.setChecked(False))
         self.pull_map.clicked.connect(self._pull_map)
         self.push_map.clicked.connect(self._push_map)
+        self.load_map.clicked.connect(self._load_map_file)
         self.map_start.clicked.connect(self._start_mapping)
         self.map_save.clicked.connect(self._save_map)
         self.map_complete.clicked.connect(self._complete_scan)
@@ -2197,6 +2215,7 @@ class MapTab(QWidget):
             self.worker.stop_jog()
         else:
             self.edit_mode.setChecked(False)   # modes are mutually exclusive
+            self.reloc_mode.setChecked(False)
             self.view.setFocus()      # so WASD works right after checking
         self.hint.setText(
             "JOG (map focused): W/↑ fwd  S/↓ back  A/← turn L  D/→ turn R  "
@@ -2234,7 +2253,9 @@ class MapTab(QWidget):
     def _set_reloc_mode(self, on):
         if on:
             self.edit_mode.setChecked(False)   # modes are mutually exclusive
+            self.jog_mode.setChecked(False)
         self.view.relocate_mode = on
+        self.reloc_mode.setStyleSheet(self._reloc_btn_style(on))
         self.hint.setText(
             "RELOCATE: press at robot position, drag toward heading, release"
             if on else "click a node to move (auto-routed); "
@@ -2279,6 +2300,29 @@ class MapTab(QWidget):
             return
         self.worker.request_push_map(smap)
         self.hint.setText("push requested (4010): %s" % path)
+
+    def _load_map_file(self):
+        """Open a local .smap file and display it (no upload to the robot)."""
+        import os
+        from PyQt5.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load map file (local)", "",
+            "SEER map (*.smap *.json);;All (*)")
+        if not path:
+            return
+        try:
+            import json as _json
+            with open(path, encoding="utf-8") as f:
+                raw = _json.load(f)
+            points, curves, stations, graph = parse_smap(raw)
+        except (OSError, ValueError) as exc:
+            self.hint.setText("load aborted, cannot read map: %s" % exc)
+            return
+        name = smap_metadata(raw).get("name") or os.path.basename(path)
+        self.local_map_loaded.emit({"name": name, "points": points,
+                                    "curves": curves, "stations": stations,
+                                    "graph": graph, "raw": raw})
+        self.hint.setText("loaded local map: %s" % path)
 
     # -- SLAM mapping ------------------------------------------------------
 
@@ -2393,11 +2437,20 @@ class MapTab(QWidget):
                     "padding:3px 12px;}")
         return ""
 
+    @staticmethod
+    def _reloc_btn_style(active):
+        # amber filled while relocate mode is armed (distinct from Edit green)
+        if active:
+            return ("QPushButton{background:#f59e0b;color:#111;font-weight:bold;"
+                    "border:2px solid #b45309;border-radius:4px;"
+                    "padding:3px 12px;}")
+        return ""
+
     def _set_nonedit_controls(self, enabled):
         """Enable/disable everything else so Edit is the only active mode:
         no Pull/Push, no navigation, no mapping, no relocate/jog while editing."""
-        for w in (self.pull_map, self.push_map, self.nav_path, self.nav_free,
-                  self.map_start, self.reloc_mode, self.jog_mode):
+        for w in (self.pull_map, self.push_map, self.load_map, self.nav_path,
+                  self.nav_free, self.map_start, self.reloc_mode, self.jog_mode):
             w.setEnabled(enabled)
 
     def _set_edit_mode(self, on):
@@ -2980,21 +3033,19 @@ class MapTab(QWidget):
         wspeed_deg = self.wspeed.value()
         # API wants max_wspeed in rad/s; the UI takes deg/s
         wspeed = math.radians(wspeed_deg) if wspeed_deg else None
-        # confirm before moving the robot (an accidental click must not launch it)
-        mode = "Free Nav" if self.nav_free.isChecked() else "Path Nav"
-        limits = []
-        if speed:
-            limits.append("%.1f m/s" % speed)
-        if wspeed_deg:
-            limits.append("%.0f deg/s" % wspeed_deg)
-        if QMessageBox.question(
-                self, "Navigate",
-                "Move to '%s' via %s%s?"
-                % (station_id, mode,
-                   " at " + ", ".join(limits) if limits else ""),
-                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
         if self.nav_free.isChecked():
+            # Free Nav is risky (straight line to the target, ignoring the path
+            # network). Warn ONCE per app session, then go straight through.
+            if not self._free_nav_warned:
+                if QMessageBox.warning(
+                        self, "Free Nav",
+                        "Free Nav drives the robot straight to the target, "
+                        "ignoring the path network.\n"
+                        "This warning is shown only once this session.\n\n"
+                        "Continue with Free Nav?",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+                self._free_nav_warned = True
             s = self.view.by_id.get(station_id)
             if not s:
                 return
@@ -3003,6 +3054,19 @@ class MapTab(QWidget):
             self.worker.request_free_goto(s["x"], s["y"], s.get("r", 0.0),
                                           speed or None, wspeed)
             self.hint.setText("free-navigating to %s" % station_id)
+            return
+        # Path Nav: confirm each click (an accidental click must not launch it)
+        limits = []
+        if speed:
+            limits.append("%.1f m/s" % speed)
+        if wspeed_deg:
+            limits.append("%.0f deg/s" % wspeed_deg)
+        if QMessageBox.question(
+                self, "Navigate",
+                "Move to '%s' via Path Nav%s?"
+                % (station_id,
+                   " at " + ", ".join(limits) if limits else ""),
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         # Path Nav: the robot reports its real path (1020) while running; this
         # is just a first guess until that arrives
@@ -3853,6 +3917,7 @@ class MainWindow(QMainWindow):
         w.lidar_config.connect(self.model_tab.on_lidar)
         w.log_line.connect(self.log_tab.append)
         self.map_tab.relocate_requested.connect(self._relocate)
+        self.map_tab.local_map_loaded.connect(self._on_map)  # local .smap file
         self.status_tab.recover_requested.connect(self._recover_estop)
         self.status_tab.reconnect_requested.connect(self._reconnect)
         self.status_tab.refresh_requested.connect(self._refresh_status)
@@ -3913,7 +3978,7 @@ class MainWindow(QMainWindow):
     def _on_nav(self, status, target):
         # route highlight comes from the worker's nav_path (real robot path);
         # here just track the target label and pause-button state
-        self.map_tab.view.target = target if status == rnc.TASK_RUNNING else ""
+        self.map_tab.view.target = target if status == seer.TASK_RUNNING else ""
         self.map_tab.view.update()
         # the robot's reported task_status is the single source of truth for
         # the Pause/Resume button (avoids the manual-toggle vs poll race)
@@ -3931,6 +3996,10 @@ class MainWindow(QMainWindow):
 
     def _toggle_estop(self):
         self.estop_on = not self.estop_on
+        if self.estop_on:
+            # disarm jog too: while estopped the GUI must not command any
+            # motion, so a re-pressed key cannot re-arm the jog into 2010
+            self.map_tab.jog_mode.setChecked(False)
         self.worker.request_estop(self.estop_on)
         self.btn_estop.setStyleSheet(self._estop_style(self.estop_on))
         self.btn_estop.setText("✅  RELEASE E-STOP" if self.estop_on
@@ -3941,7 +4010,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_pause(self):
         # decide from the robot's actual state, not a local flag
-        if self._task_status == rnc.TASK_SUSPENDED:
+        if self._task_status == seer.TASK_SUSPENDED:
             self.worker.request_resume()
             self.statusBar().showMessage("resume navigation sent (3002)", 3000)
         else:
@@ -3956,7 +4025,7 @@ class MainWindow(QMainWindow):
                     "pause navigation sent (3001)", 3000)
 
     def _update_pause_button(self):
-        suspended = self._task_status == rnc.TASK_SUSPENDED
+        suspended = self._task_status == seer.TASK_SUSPENDED
         self.btn_pause.setText("Resume Navigation" if suspended
                                else "Pause Navigation")
         self.btn_pause.setStyleSheet(
@@ -4057,6 +4126,22 @@ class MainWindow(QMainWindow):
         ev.accept()
 
 
+def install_sigint(win):
+    """Make terminal Ctrl+C close the window cleanly.
+
+    Qt's event loop blocks inside C++, and a Python signal handler only runs
+    while Python bytecode executes -- so Ctrl+C would otherwise surface as a
+    KeyboardInterrupt in whatever slot happened to be running (and never stop
+    the worker). A periodic no-op timer gives the handler a chance to run, and
+    the handler closes the window so closeEvent() stops the worker thread.
+    """
+    signal.signal(signal.SIGINT, lambda *_: win.close())
+    tick = QTimer(win)                  # parented so it lives with the window
+    tick.timeout.connect(lambda: None)  # no-op: just lets Python run
+    tick.start(200)
+    return tick
+
+
 def main(argv):
     app = QApplication(argv)
     ip = argv[1] if len(argv) > 1 else None
@@ -4068,6 +4153,7 @@ def main(argv):
     win = MainWindow(ip)
     win.resize(960, 760)
     win.show()
+    install_sigint(win)
     return app.exec_()
 
 

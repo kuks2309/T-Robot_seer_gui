@@ -15,7 +15,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                       # calibration modules
-sys.path.insert(0, os.path.dirname(HERE))      # robokit_client
+sys.path.insert(0, os.path.dirname(HERE))      # seer_client
 
 from PyQt5.QtWidgets import QApplication        # noqa: E402
 

@@ -40,8 +40,8 @@
 - 증상: 노드를 편집·추가하고 Apply/Push(4010) 후 새 노드로 goto 시 "can not find target id LMx" 실패.
 - 원인: 4010(upload)은 맵을 **저장만** 하고 로봇의 활성(로드된) 맵을 바꾸지 않음.
 - 수정: push_map 워커 핸들러에서 4010 성공 후 `switch_map`(2022, control 포트, `{"map_name": ...}`)을 호출해 활성 맵 전환 → `_load_map` 재로드.
-- SIL: `robokit_sim._h_switch_map` 추가(2022 디스패치), 없는 맵 이름이면 ret_code 1.
-- 클라이언트: `robokit_client.API_SWITCH_MAP = 2022`, `switch_map(map_name)` 추가.
+- SIL: `seer_sim._h_switch_map` 추가(2022 디스패치), 없는 맵 이름이면 ret_code 1.
+- 클라이언트: `seer_client.API_SWITCH_MAP = 2022`, `switch_map(map_name)` 추가.
 
 ## UI/UX 개선 및 버그 수정 (동일 세션 후속 작업)
 
@@ -78,6 +78,47 @@
 
 - 회귀 테스트 추가(단일 클릭 패널 표시, 줌 유지, jog idle 정지 안 함, Pull 화면 반영, edit 컨트롤 차단/복구, Apply 후 모드 해제, Edit 토글 버튼, 모델 클릭 선택, 패널 고정폭 등).
 - 전체 **105개 통과**.
+
+## 후속 작업 2 — Load Map, Relocate 토글, 안전 수정, 모듈 rename
+
+### Map 탭 — Load Map (로컬 파일 불러오기)
+
+- 상단에 **Load Map** 버튼 추가: 로컬 `.smap`/`.json` 을 열어 **화면에 표시만** 한다(로봇 업로드 없음).
+- `MapTab.local_map_loaded` 시그널 → MainWindow `_on_map` 에 연결(Pull 과 동일한 화면 반영 경로 재사용). 맵 이름은 `header.mapName`, 없으면 파일명.
+- Edit 모드 중에는 Load Map 도 비활성화(편집 내용 덮어쓰기 방지).
+- 세 기능 구분: **Load**(로컬→화면) / **Pull**(로봇→파일+화면) / **Push**(로컬 파일→로봇 업로드+적용).
+
+### Relocate — 색상 토글 버튼 + 단발성
+
+- `Relocate mode` 체크박스 → **`Relocate` 체크형 버튼**으로 변경, 활성 시 **호박색**(`_reloc_btn_style`, Edit 초록과 구분).
+- 클릭+드래그(위치·heading 지정) 방식은 그대로 유지.
+- **제스처 1회로 토글 자동 해제**: `view.relocate_pose` emit 시 `reloc_mode.setChecked(False)` → 단발성 relocate.
+- 모드 상호배타 정리: Relocate 켜면 Edit·Jog 해제, Jog 켜면 Relocate 해제.
+- 상단 버튼 순서: **Relocate → Path Nav → Free Nav**.
+
+### Free Nav 경고 — 앱 실행당 1회
+
+- Free Nav 는 경로망을 무시하고 직선 이동하는 위험 동작이라, **첫 사용 시 1회만** 경고 표시 후 이후엔 바로 진행(`_free_nav_warned` 플래그, UI 재시작 시 초기화). 경고를 거절(No)하면 미이동 + 다음에 재경고.
+- Path Nav 는 기존대로 매 클릭 확인 유지.
+
+### 안전·종료 수정 (issues_and_fixes 기록 참조)
+
+- **Ctrl+C 로 GUI 종료 불가** → `install_sigint(win)` 추가(SIGINT 핸들러 + 200ms no-op QTimer). Ctrl+C 1회로 `closeEvent` → `worker.stop()` 정상 종료.
+- **E-STOP 이 조그를 해제하지 않음** → `request_estop()` 에서 `_jog = None`, `_toggle_estop()` 에서 `jog_mode` 해제. 6004 직후 2010 재전송 차단(SIL 와이어 검증: 6회 → 0회).
+
+### 모듈 rename — `seer_*` 통일
+
+- 파일: `robokit_client.py` → **`seer_client.py`**, `robokit_sim.py` → **`seer_sim.py`**, `test_robokit_client.py` → **`test_seer_client.py`** (git mv, 이력 보존).
+- stale 별칭 `rnc`(구 `robot_nav_client` 잔재) → **`seer`** (192곳).
+- **클래스명은 SEER API 공식 명칭 유지**: `RobokitClient`, `RobokitError` (변경하지 않음).
+- 문서 참조 일괄 갱신(README, RUN, docs/*).
+
+### 검증
+
+- 회귀 테스트 추가: Load Map(로컬 로드/취소), Relocate 토글(색상·단발 해제·상호배타), Free Nav 1회 경고, SIGINT 종료, E-STOP 조그 해제.
+- 전체 **117개 통과**. E-STOP·Ctrl+C 는 SIL 대상 실제 구동으로 end-to-end 확인.
+
+> 참고: SIL 순간이동 증상은 코드 버그가 아니라 **잔재 시뮬레이터 프로세스**(고속 `--speed` 로 띄운 것이 포트를 점유)에 GUI 가 붙은 것이 원인. 새 시뮬레이터는 `OSError: Address already in use` 로 죽는다. 증상 시 `pgrep -af seer_sim` → `pkill -f seer_sim` 후 재기동.
 
 ## 실행 방법
 

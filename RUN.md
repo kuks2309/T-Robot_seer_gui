@@ -24,7 +24,7 @@ python3 seer_gui.py
 
 # 터미널 1 : 시뮬레이터 (실제 지도 + 실제 로봇 모델로 실행)
 cd ~/Project/jsy/T-Robot_seer_gui
-python3 robokit_sim.py --smap maps/260709_test.smap --model maps/Foil_A082.model.json --speed 1.0
+python3 seer_sim.py --smap maps/260709_test.smap --model maps/Foil_A082.model.json --speed 1.0
 
 # 터미널 2 : UI (시뮬레이터에 연결)
 cd ~/Project/jsy/T-Robot_seer_gui
@@ -50,7 +50,7 @@ python3 seer_gui.py 127.0.0.1
 ss -ltn | grep 19204
 
 # 시뮬레이터 강제 종료:
-pkill -f robokit_sim.py
+pkill -f seer_sim.py
 
 
 ────────────────────────────────────────

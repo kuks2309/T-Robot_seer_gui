@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SIL (Software-In-the-Loop) integration tests.
 
-Runs the real RobokitClient against the time-based robokit_sim simulator
+Runs the real RobokitClient against the time-based seer_sim simulator
 (ephemeral ports) and verifies the full tutorial loop with realistic
 timing: relocation duration, travel time between stations, pause/cancel.
 """
@@ -9,8 +9,8 @@ timing: relocation duration, travel time between stations, pause/cancel.
 import time
 import unittest
 
-import robokit_client as rnc
-from robokit_sim import SimRobot, SimServer
+import seer_client as seer
+from seer_sim import SimRobot, SimServer
 
 
 def _quiet(*_a, **_k):
@@ -27,9 +27,9 @@ class SilTest(unittest.TestCase):
                               old_rbk=self.OLD_RBK, log=_quiet)
         self.server = SimServer(self.robot, ports={"status": 0, "control": 0,
                                                    "nav": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", timeout=3.0,
+        self.client = seer.RobokitClient("127.0.0.1", timeout=3.0,
                                         ports=self.server.bound)
-        rnc.POLL_INTERVAL = 0.02
+        seer.POLL_INTERVAL = 0.02
 
     def tearDown(self):
         self.client.close()
@@ -43,7 +43,7 @@ class SilTest(unittest.TestCase):
 
         for target in ("LM2", "LM3"):
             resp = self.client.goto(target, timeout=10, log=_quiet)
-            self.assertEqual(resp["task_status"], rnc.TASK_COMPLETED)
+            self.assertEqual(resp["task_status"], seer.TASK_COMPLETED)
             self.assertEqual(resp["target_id"], target)
 
         loc = self.client.call("status", 1004)
@@ -54,31 +54,31 @@ class SilTest(unittest.TestCase):
     def test_position_interpolates_while_running(self):
         self.robot.speed = 1.0  # 2 m to LM2 -> 2 s travel
         self.client.relocalize(None, timeout=5, log=_quiet)
-        self.client.call("nav", rnc.API_GOTARGET,
+        self.client.call("nav", seer.API_GOTARGET,
                          {"id": "LM2", "source_id": "SELF_POSITION"})
         time.sleep(0.5)
         mid = self.client.call("status", 1004)
         self.assertGreater(mid["x"], 0.05)   # left LM1...
         self.assertLess(mid["x"], 1.95)      # ...but not yet at LM2
-        st = self.client.call("status", rnc.API_NAV_STATUS)
-        self.assertEqual(st["task_status"], rnc.TASK_RUNNING)
+        st = self.client.call("status", seer.API_NAV_STATUS)
+        self.assertEqual(st["task_status"], seer.TASK_RUNNING)
 
     def test_pause_resume_cancel(self):
         self.robot.speed = 1.0
-        self.client.call("nav", rnc.API_GOTARGET, {"id": "LM2",
+        self.client.call("nav", seer.API_GOTARGET, {"id": "LM2",
                                                    "source_id": "SELF_POSITION"})
         self.client.call("nav", 3001)  # pause
-        st = self.client.call("status", rnc.API_NAV_STATUS)
-        self.assertEqual(st["task_status"], rnc.TASK_SUSPENDED)
+        st = self.client.call("status", seer.API_NAV_STATUS)
+        self.assertEqual(st["task_status"], seer.TASK_SUSPENDED)
         self.client.call("nav", 3002)  # resume
-        st = self.client.call("status", rnc.API_NAV_STATUS)
-        self.assertEqual(st["task_status"], rnc.TASK_RUNNING)
+        st = self.client.call("status", seer.API_NAV_STATUS)
+        self.assertEqual(st["task_status"], seer.TASK_RUNNING)
         self.client.call("nav", 3003)  # cancel
-        st = self.client.call("status", rnc.API_NAV_STATUS)
-        self.assertEqual(st["task_status"], rnc.TASK_CANCELED)
+        st = self.client.call("status", seer.API_NAV_STATUS)
+        self.assertEqual(st["task_status"], seer.TASK_CANCELED)
 
     def test_unknown_station_fails(self):
-        with self.assertRaises(rnc.RobokitError):
+        with self.assertRaises(seer.RobokitError):
             self.client.goto("NOPE", timeout=5, log=_quiet)
 
     def test_routes_through_intermediate_nodes(self):
@@ -98,7 +98,7 @@ class SilTest(unittest.TestCase):
             resp = self.client.goto("LM3", timeout=10, log=_quiet)
         finally:
             self.robot.log = orig
-        self.assertEqual(resp["task_status"], rnc.TASK_COMPLETED)
+        self.assertEqual(resp["task_status"], seer.TASK_COMPLETED)
         self.assertIn("LM2", passed)  # went through the intermediate node
 
     def test_startup_battery_and_station_list(self):
@@ -119,7 +119,7 @@ class SilOldRbkTest(SilTest):
 
     def test_confirm_2003_needed(self):
         self.client.relocalize({"isAuto": True}, timeout=10, log=_quiet)
-        self.assertEqual(self.robot.reloc_status, rnc.RELOC_SUCCESS)
+        self.assertEqual(self.robot.reloc_status, seer.RELOC_SUCCESS)
 
 
 if __name__ == "__main__":

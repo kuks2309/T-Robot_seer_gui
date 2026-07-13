@@ -12,8 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtWidgets import QApplication
 
-import robokit_client as rnc
-from robokit_sim import SimRobot, SimServer
+import seer_client as seer
+from seer_sim import SimRobot, SimServer
 import seer_gui
 
 _app = QApplication.instance() or QApplication([])
@@ -26,7 +26,7 @@ def _quiet(*_a, **_k):
 class ParseSmapTest(unittest.TestCase):
     def test_parse_sim_smap(self):
         robot = SimRobot(log=_quiet)
-        smap = robot.handle(rnc.API_DOWNLOAD_MAP, {"map_name": "sim_map"})
+        smap = robot.handle(seer.API_DOWNLOAD_MAP, {"map_name": "sim_map"})
         points, curves, stations, graph = seer_gui.parse_smap(smap)
         self.assertGreater(len(points), 100)              # wall point cloud
         self.assertEqual(len(curves), len(robot.stations))
@@ -283,7 +283,10 @@ class ModelTabClickTest(unittest.TestCase):
     def test_view_click_selects_tree_row(self):
         tab = seer_gui.ModelTab()
         tab._lasers = [{"name": "Front"}, {"name": "RearL"}]
-        tab._wheels = [{"name": "FrontWalk"}, {"name": "RearWalk"}]
+        # dev_idx as wheels_from_model() emits it — _on_select reads it to
+        # address the motor device on write-back
+        tab._wheels = [{"name": "FrontWalk", "dev_idx": 0},
+                       {"name": "RearWalk", "dev_idx": 1}]
         tab._geom = {"head": 1.0, "tail": 1.0, "width": 1.4}
         tab._rebuild_tree()
         tab._on_view_click("laser", 1)
@@ -323,7 +326,7 @@ class WorkerSilTest(unittest.TestCase):
             lambda p: got.__setitem__("path", p) if p else None)
         worker.nav_status.connect(
             lambda s, t: got.__setitem__("done", t)
-            if s == rnc.TASK_COMPLETED and t else None)
+            if s == seer.TASK_COMPLETED and t else None)
         worker.start()
 
         deadline = time.monotonic() + 5
@@ -366,8 +369,8 @@ class TaskChainSilTest(unittest.TestCase):
                               log=_quiet)
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", ports=self.server.bound)
-        rnc.POLL_INTERVAL = 0.02
+        self.client = seer.RobokitClient("127.0.0.1", ports=self.server.bound)
+        seer.POLL_INTERVAL = 0.02
 
     def tearDown(self):
         self.client.close()
@@ -380,7 +383,7 @@ class TaskChainSilTest(unittest.TestCase):
             if "passed" in m else None
         resp = self.client.goto_list(["LM2", "LM3", "LM5", "LM6"],
                                      timeout=10, log=_quiet)
-        self.assertEqual(resp["task_status"], rnc.TASK_COMPLETED)
+        self.assertEqual(resp["task_status"], seer.TASK_COMPLETED)
         # visited the chosen nodes in the given order
         self.assertEqual([n for n in passed if n in
                           ("LM3", "LM5", "LM6")], ["LM3", "LM5", "LM6"])
@@ -388,7 +391,7 @@ class TaskChainSilTest(unittest.TestCase):
     def test_jump_rejected(self):
         self.robot.at_station = "LM2"
         # LM2 -> LM5 is a jump (not directly connected) -> FAILED
-        with self.assertRaises(rnc.RobokitError):
+        with self.assertRaises(seer.RobokitError):
             self.client.goto_list(["LM2", "LM5"], timeout=5, log=_quiet)
 
     def test_duration_makes_robot_dwell_before_completing(self):
@@ -400,7 +403,7 @@ class TaskChainSilTest(unittest.TestCase):
                                      per_options=[{"duration": 400}],
                                      timeout=10, log=_quiet)
         elapsed = time.monotonic() - t0
-        self.assertEqual(resp["task_status"], rnc.TASK_COMPLETED)
+        self.assertEqual(resp["task_status"], seer.TASK_COMPLETED)
         self.assertGreaterEqual(elapsed, 0.35, "dwell was not honored")
 
 
@@ -413,8 +416,8 @@ class ControlEstopSilTest(unittest.TestCase):
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0,
             "other": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", ports=self.server.bound)
-        rnc.POLL_INTERVAL = 0.02
+        self.client = seer.RobokitClient("127.0.0.1", ports=self.server.bound)
+        seer.POLL_INTERVAL = 0.02
 
     def tearDown(self):
         self.client.close()
@@ -430,27 +433,27 @@ class ControlEstopSilTest(unittest.TestCase):
         self.assertFalse(self.client.control_owner()["locked"])
 
     def test_soft_estop_halts_and_recovers(self):
-        self.client.call("nav", rnc.API_GOTARGET,
+        self.client.call("nav", seer.API_GOTARGET,
                          {"id": "LM3", "source_id": "SELF_POSITION",
                           "task_id": "t"})
         time.sleep(0.05)
         self.client.soft_estop(True)
-        self.assertEqual(self.client.call("status", rnc.API_NAV_STATUS)
-                         ["task_status"], rnc.TASK_CANCELED)
+        self.assertEqual(self.client.call("status", seer.API_NAV_STATUS)
+                         ["task_status"], seer.TASK_CANCELED)
         self.assertTrue(self.client.estop_status()["soft_emc"])
         # new nav rejected while estopped
-        self.client.call("nav", rnc.API_GOTARGET,
+        self.client.call("nav", seer.API_GOTARGET,
                          {"id": "LM2", "source_id": "SELF_POSITION",
                           "task_id": "t2"})
-        self.assertEqual(self.client.call("status", rnc.API_NAV_STATUS)
-                         ["task_status"], rnc.TASK_FAILED)
+        self.assertEqual(self.client.call("status", seer.API_NAV_STATUS)
+                         ["task_status"], seer.TASK_FAILED)
         # recover -> can move again
         self.client.soft_estop(False)
         self.assertFalse(self.client.estop_status()["soft_emc"])
         self.client.goto("LM2", timeout=5, log=_quiet)
 
     def test_relocation_sets_pose(self):
-        self.client.call("control", rnc.API_RELOC,
+        self.client.call("control", seer.API_RELOC,
                          {"x": 3.0, "y": 1.5, "angle": 1.5707963})
         loc = self.client.call("status", 1004)
         self.assertAlmostEqual(loc["x"], 3.0, places=5)
@@ -485,7 +488,7 @@ class ControlEstopSilTest(unittest.TestCase):
         self.client._conn("status").close()   # break the cached socket
         try:
             self.client.robot_info()
-        except (rnc.RobokitError, OSError):
+        except (seer.RobokitError, OSError):
             pass                                # first call may fail
         # socket was dropped; a fresh one is opened and works
         self.assertEqual(self.client.robot_info()["model"], "SIM-100")
@@ -615,7 +618,7 @@ class MapPushPullSilTest(unittest.TestCase):
         self.robot = SimRobot(speed=50.0, reloc_time=0.05, log=_quiet)
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", ports=self.server.bound)
+        self.client = seer.RobokitClient("127.0.0.1", ports=self.server.bound)
 
     def tearDown(self):
         self.client.close()
@@ -648,7 +651,7 @@ class MapPushPullSilTest(unittest.TestCase):
         self.assertEqual(names, {"PA", "PB"})
 
     def test_push_rejects_non_object(self):
-        with self.assertRaises(rnc.RobokitError):
+        with self.assertRaises(seer.RobokitError):
             self.client.upload_map("not-a-map")
 
 
@@ -660,7 +663,7 @@ class SlamSilTest(unittest.TestCase):
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0,
             "other": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", ports=self.server.bound)
+        self.client = seer.RobokitClient("127.0.0.1", ports=self.server.bound)
 
     def tearDown(self):
         self.client.close()
@@ -672,7 +675,7 @@ class SlamSilTest(unittest.TestCase):
         self.assertIn("confidence", loc)
         self.assertTrue(0.0 <= loc["confidence"] <= 1.0)
         # high once relocated
-        self.robot.reloc_status = rnc.RELOC_SUCCESS
+        self.robot.reloc_status = seer.RELOC_SUCCESS
         self.robot._reloc_done_at = 0.0
         self.assertGreater(self.client.call("status", 1004)["confidence"], 0.9)
 
@@ -736,7 +739,7 @@ class SimRoutingTest(unittest.TestCase):
     off the route it returns to the nearest node first, no diagonal cutting."""
 
     def _robot(self):
-        from robokit_sim import SimRobot
+        from seer_sim import SimRobot
         return SimRobot(stations={"A": (0.0, 0.0), "B": (10.0, 0.0),
                                   "C": (20.0, 0.0)}, speed=50.0, log=_quiet)
 
@@ -744,7 +747,7 @@ class SimRoutingTest(unittest.TestCase):
         r = self._robot()
         r.x, r.y = 10.0, 3.0          # jogged off the line, nearest to B
         r.at_station = "A"            # stale current_station
-        r.handle(rnc.API_GOTARGET, {"id": "C"})
+        r.handle(seer.API_GOTARGET, {"id": "C"})
         # first waypoint is the nearest node B (return to route), not straight C
         self.assertEqual(r._route[0], "B")
 
@@ -752,16 +755,16 @@ class SimRoutingTest(unittest.TestCase):
         r = self._robot()
         r.x, r.y = 0.0, 0.0           # exactly on A
         r.at_station = "A"
-        r.handle(rnc.API_GOTARGET, {"id": "B"})
+        r.handle(seer.API_GOTARGET, {"id": "B"})
         # already on A -> first leg is straight to B, no zero-length A leg
         self.assertEqual(r._route[0], "B")
 
     def test_jog_updates_current_station_to_nearest(self):
         r = self._robot()
         r.at_station = "A"
-        r.handle(rnc.API_OPEN_LOOP, {"vx": 0.0, "vy": 0.0, "w": 0.0})
+        r.handle(seer.API_OPEN_LOOP, {"vx": 0.0, "vy": 0.0, "w": 0.0})
         r.x, r.y = 19.0, 0.0          # drove near C
-        r.handle(rnc.API_STOP_MOTION, {})
+        r.handle(seer.API_STOP_MOTION, {})
         self.assertEqual(r.at_station, "C")
 
 
@@ -772,7 +775,7 @@ class JogSilTest(unittest.TestCase):
         self.robot = SimRobot(speed=50.0, reloc_time=0.05, log=_quiet)
         self.server = SimServer(self.robot, ports={
             "status": 0, "control": 0, "nav": 0, "config": 0}).start()
-        self.client = rnc.RobokitClient("127.0.0.1", ports=self.server.bound)
+        self.client = seer.RobokitClient("127.0.0.1", ports=self.server.bound)
 
     def tearDown(self):
         self.client.close()
@@ -799,9 +802,9 @@ class JogSilTest(unittest.TestCase):
             else list(self.robot.stations)[0]
         target = [s for s in self.robot.stations
                   if s != self.robot.at_station][0]
-        self.robot.task_status = rnc.TASK_RUNNING
+        self.robot.task_status = seer.TASK_RUNNING
         self.client.open_loop(vx=0.2, duration=500)
-        self.assertEqual(self.robot.task_status, rnc.TASK_CANCELED)
+        self.assertEqual(self.robot.task_status, seer.TASK_CANCELED)
 
 
 class JogKeyboardGuardTest(unittest.TestCase):
@@ -886,6 +889,8 @@ class _FakeWorker:
     def __init__(self):
         self.sent = None
         self.pushed = None
+        self.free_goto = None
+        self.goto = None
 
     def request_goto_list(self, segments, loop=False, count=0):
         self.sent = (segments, loop, count)
@@ -895,6 +900,12 @@ class _FakeWorker:
 
     def request_push_map(self, smap):
         self.pushed = smap
+
+    def request_free_goto(self, x, y, r, speed=None, wspeed=None):
+        self.free_goto = (x, y, r, speed, wspeed)
+
+    def request_goto(self, target, speed=None, wspeed=None):
+        self.goto = (target, speed, wspeed)
 
     def set_jog(self, *a):
         pass
@@ -975,6 +986,212 @@ class SmapEditorModelTest(unittest.TestCase):
     def test_edge_length(self):
         s = self._map()
         self.assertAlmostEqual(seer_gui.smap_edge_length(s, "LM1", "LM2"), 5.0)
+
+
+class MapLoadFileTest(unittest.TestCase):
+    """Load Map opens a local .smap and displays it (no robot upload)."""
+
+    def _tab(self):
+        return seer_gui.MapTab(_FakeWorker(),
+                               {"graph": {}, "station": "", "mapview": None})
+
+    def test_load_local_smap_emits_map_without_push(self):
+        import tempfile
+        tab = self._tab()
+        raw = {"header": {"mapName": "local_test"},
+               "advancedPointList": [], "advancedCurveList": [],
+               "normalPosList": []}
+        seer_gui.smap_add_station(raw, "LM1", 0.0, 0.0)
+        seer_gui.smap_add_station(raw, "LM2", 5.0, 0.0)
+        seer_gui.smap_toggle_edge(raw, "LM1", "LM2")
+        path = os.path.join(tempfile.gettempdir(), "seer_load_test.smap")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+        got = []
+        tab.local_map_loaded.connect(lambda d: got.append(d))
+        try:
+            with mock.patch("PyQt5.QtWidgets.QFileDialog.getOpenFileName",
+                            return_value=(path, "")):
+                tab._load_map_file()
+        finally:
+            os.remove(path)
+        self.assertTrue(got, "no local_map_loaded emitted")
+        d = got[-1]
+        self.assertEqual(d["name"], "local_test")
+        self.assertEqual([s["id"] for s in d["stations"]], ["LM1", "LM2"])
+        self.assertIn("raw", d)
+        self.assertIsNone(tab.worker.pushed)     # never uploaded to the robot
+
+    def test_load_cancel_is_noop(self):
+        tab = self._tab()
+        got = []
+        tab.local_map_loaded.connect(lambda d: got.append(d))
+        with mock.patch("PyQt5.QtWidgets.QFileDialog.getOpenFileName",
+                        return_value=("", "")):
+            tab._load_map_file()
+        self.assertFalse(got)
+
+
+class EstopClearsJogTest(unittest.TestCase):
+    """E-STOP must also kill a held jog: no 2010 re-sends after the 6004.
+
+    Previously request_estop() only cleared the command queue, so a key held
+    down kept the worker's _jog tuple alive and the loop kept re-sending 2010
+    right after the estop -- the robot only stopped because the firmware
+    rejected it. The drop/disconnect path already did _jog = None; the estop
+    path did not.
+    """
+
+    def setUp(self):
+        self.robot = SimRobot(speed=50.0, reloc_time=0.05, log=_quiet)
+        self.server = SimServer(self.robot, ports={
+            "status": 0, "control": 0, "nav": 0, "config": 0,
+            "other": 0}).start()
+        self.win = seer_gui.MainWindow("127.0.0.1", ports=self.server.bound)
+
+    def tearDown(self):
+        self.win.worker.stop()
+        self.win.worker.wait(2000)
+        self.server.close()
+
+    def test_engaging_estop_clears_held_jog(self):
+        w = self.win.worker
+        w.set_jog(0.2, 0.0, 0.0)                 # key held down
+        self.assertIsInstance(w._jog, tuple)
+        w.request_estop(True)
+        self.assertIsNone(w._jog, "estop left a held jog armed -> 2010 spam")
+
+    def test_releasing_estop_does_not_clear_jog(self):
+        w = self.win.worker
+        w.set_jog(0.2, 0.0, 0.0)
+        w.request_estop(False)                   # release only guards on `on`
+        self.assertIsInstance(w._jog, tuple)
+
+    def test_estop_button_disarms_jog_mode(self):
+        # UI side: while estopped a re-pressed key must not re-arm the jog
+        self.win.map_tab.jog_mode.setChecked(True)
+        self.win._toggle_estop()                 # press EMERGENCY STOP
+        self.assertTrue(self.win.estop_on)
+        self.assertFalse(self.win.map_tab.jog_mode.isChecked())
+        self.assertIsNone(self.win.worker._jog)
+
+
+class SigintShutdownTest(unittest.TestCase):
+    """Ctrl+C must close the window (-> closeEvent -> worker.stop())."""
+
+    def test_sigint_handler_closes_window(self):
+        import signal as _signal
+
+        class _Win:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        win = _Win()
+        prev = _signal.getsignal(_signal.SIGINT)
+        try:
+            # QTimer needs a real QObject parent; patch it out for this check
+            with mock.patch.object(seer_gui, "QTimer"):
+                seer_gui.install_sigint(win)
+            handler = _signal.getsignal(_signal.SIGINT)
+            self.assertTrue(callable(handler))
+            self.assertIsNot(handler, prev)          # our handler is installed
+            handler(_signal.SIGINT, None)            # simulate Ctrl+C
+            self.assertTrue(win.closed)              # -> window closed
+        finally:
+            _signal.signal(_signal.SIGINT, prev)     # restore for other tests
+
+    def test_timer_started_so_python_can_run(self):
+        # without a periodic timer the handler would never fire under Qt's loop
+        win = seer_gui.QWidget()
+        prev = __import__("signal").getsignal(__import__("signal").SIGINT)
+        try:
+            tick = seer_gui.install_sigint(win)
+            self.assertTrue(tick.isActive())
+            self.assertGreater(tick.interval(), 0)
+        finally:
+            __import__("signal").signal(
+                __import__("signal").SIGINT, prev)
+
+
+class FreeNavWarnOnceTest(unittest.TestCase):
+    """Free Nav warns once per app session, then proceeds silently."""
+
+    def _tab(self):
+        tab = seer_gui.MapTab(_FakeWorker(),
+                              {"graph": {}, "station": "", "mapview": None})
+        raw = {"advancedPointList": [], "advancedCurveList": [],
+               "normalPosList": []}
+        seer_gui.smap_add_station(raw, "LM1", 1.0, 2.0)
+        tab.set_raw_smap(raw)
+        tab.view.set_map({"points": [], "curves": [],
+                          "stations": [{"id": "LM1", "type": "LocationMark",
+                                        "x": 1.0, "y": 2.0, "r": 0.0}]})
+        tab.nav_free.setChecked(True)
+        return tab
+
+    def test_free_nav_warns_once_then_proceeds(self):
+        tab = self._tab()
+        with mock.patch.object(seer_gui.QMessageBox, "warning",
+                               return_value=seer_gui.QMessageBox.Yes) as warn:
+            tab._on_click("LM1")
+            tab._on_click("LM1")
+            tab._on_click("LM1")
+        self.assertEqual(warn.call_count, 1)             # warned only once
+        self.assertIsNotNone(tab.worker.free_goto)
+
+    def test_declined_warning_does_not_move_and_re_warns(self):
+        tab = self._tab()
+        with mock.patch.object(seer_gui.QMessageBox, "warning",
+                               return_value=seer_gui.QMessageBox.No):
+            tab._on_click("LM1")
+        self.assertIsNone(tab.worker.free_goto)          # declined -> no move
+        # not acknowledged yet -> the warning appears again next time
+        with mock.patch.object(seer_gui.QMessageBox, "warning",
+                               return_value=seer_gui.QMessageBox.Yes) as warn:
+            tab._on_click("LM1")
+        self.assertEqual(warn.call_count, 1)
+        self.assertIsNotNone(tab.worker.free_goto)
+
+
+class RelocateToggleTest(unittest.TestCase):
+    """Relocate is a colored toggle button; one gesture disarms it."""
+
+    def _tab(self):
+        return seer_gui.MapTab(_FakeWorker(),
+                               {"graph": {}, "station": "", "mapview": None})
+
+    def test_reloc_is_checkable_colored_button(self):
+        from PyQt5.QtWidgets import QPushButton
+        tab = self._tab()
+        self.assertIsInstance(tab.reloc_mode, QPushButton)
+        self.assertTrue(tab.reloc_mode.isCheckable())
+        self.assertEqual(tab.reloc_mode.text(), "Relocate")
+        tab.reloc_mode.setChecked(True)
+        self.assertTrue(tab.view.relocate_mode)
+        self.assertTrue(tab.reloc_mode.styleSheet())     # amber while armed
+        tab.reloc_mode.setChecked(False)
+        self.assertFalse(tab.view.relocate_mode)
+        self.assertEqual(tab.reloc_mode.styleSheet(), "")
+
+    def test_one_relocate_gesture_disarms_toggle(self):
+        tab = self._tab()
+        tab.reloc_mode.setChecked(True)
+        self.assertTrue(tab.reloc_mode.isChecked())
+        tab.view.relocate_pose.emit(1.0, 2.0, 0.5)       # a completed gesture
+        self.assertFalse(tab.reloc_mode.isChecked())     # auto-disarmed
+        self.assertFalse(tab.view.relocate_mode)
+
+    def test_reloc_mutually_exclusive_with_edit_and_jog(self):
+        tab = self._tab()
+        tab.set_raw_smap({"advancedPointList": [], "advancedCurveList": [],
+                          "normalPosList": []})
+        tab.edit_mode.setChecked(True)
+        tab.reloc_mode.setChecked(True)                  # arming reloc drops edit
+        self.assertFalse(tab.edit_mode.isChecked())
+        tab.jog_mode.setChecked(True)                    # jog drops reloc
+        self.assertFalse(tab.reloc_mode.isChecked())
 
 
 class MapEditIntegrationTest(unittest.TestCase):

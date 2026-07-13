@@ -23,8 +23,8 @@ navigation 3051 → poll 1020 until task_status=4.
 ## Usage
 
 ```bash
-python3 robokit_client.py            # prompts for robot IP
-python3 robokit_client.py <robot_ip>
+python3 seer_client.py            # prompts for robot IP
+python3 seer_client.py <robot_ip>
 ```
 
 Flow: on connect the client first shows **battery status (1007)** and the
@@ -40,14 +40,14 @@ prints a warning.
 python3 -m unittest discover -p "test_*.py"   # unit + SIL, 18 tests
 ```
 
-`test_robokit_client.py` runs a mock Robokit TCP server speaking the real
+`test_seer_client.py` runs a mock Robokit TCP server speaking the real
 wire protocol (16-byte header + JSON, response no. = request + 10000) and
 verifies framing, serial matching, the 2002→1021(→2003) relocation flow and
 the 3051→1020 navigation flow. 6 tests.
 
 ## SIL (Software-In-the-Loop)
 
-`robokit_sim.py` is a time-based Robokit simulator: relocation takes real
+`seer_sim.py` is a time-based Robokit simulator: relocation takes real
 time, the robot travels between stations at a configurable speed with
 interpolated position (1004), and 3001/3002/3003 pause/resume/cancel work.
 
@@ -55,10 +55,10 @@ Manual SIL session (two terminals):
 
 ```bash
 # terminal 1 — simulator on the real ports 19204/19205/19206
-python3 robokit_sim.py            # options: --speed 0.5 --reloc-time 1.5 --old-rbk --map map.json
+python3 seer_sim.py            # options: --speed 0.5 --reloc-time 1.5 --old-rbk --map map.json
 
 # terminal 2 — the unmodified client, pointed at localhost
-python3 robokit_client.py 127.0.0.1
+python3 seer_client.py 127.0.0.1
 ```
 
 Default map: LM1(0,0) LM2(2,0) LM3(2,2) LM4(0,2). A custom map is a JSON
@@ -100,11 +100,11 @@ only to preview/validate routes — the robot does its own planning.
 - 3051 (Map tab) = give one target, robot picks the path.
 - 3066 (Task Chain tab) = give the exact node sequence, robot follows it.
 
-SIL with a real map: `python3 robokit_sim.py --smap maps/260709_test.smap`
+SIL with a real map: `python3 seer_sim.py --smap maps/260709_test.smap`
 serves the real .smap via 4011 and routes along its edge graph (BFS shortest
 path), so a LM2->LM5 goto travels LM2->LM3->LM5 instead of cutting diagonally.
 
-## Function table (robokit_client.py)
+## Function table (seer_client.py)
 
 | Function | Role | Notes |
 |---|---|---|
@@ -125,7 +125,7 @@ path), so a LM2->LM5 goto travels LM2->LM3->LM5 instead of cutting diagonally.
 Module globals: protocol constants only (ports, API numbers, status enums,
 `POLL_INTERVAL=0.2s` per the wiki's 100–200 ms request-interval guidance).
 
-## Function table (robokit_sim.py)
+## Function table (seer_sim.py)
 
 | Function | Role |
 |---|---|

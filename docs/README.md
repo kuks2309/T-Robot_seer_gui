@@ -12,5 +12,5 @@ SEER Robokit TCP/IP API (Transmission Control Protocol / Internet Protocol, Appl
 ## 관련 자산
 
 - API 명세: [../../references/seer/robokit-api/README.md](../../references/seer/robokit-api/README.md) — SEER Robokit API Protocol 위키 추출본
-- 코드: `../seer_gui.py`, `../robokit_client.py`, `../robokit_sim.py`
+- 코드: `../seer_gui.py`, `../seer_client.py`, `../seer_sim.py`
 - 테스트: `../test_*.py` (SIL (Software-In-the-Loop / 소프트웨어 인 더 루프) 포함)

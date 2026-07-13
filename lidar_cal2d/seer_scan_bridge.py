@@ -18,9 +18,9 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from tf_calculator import TFTransform2D, transform_points_2d
 
-# robokit_client lives in the parent T-Robot_seer_gui directory
+# seer_client lives in the parent T-Robot_seer_gui directory
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import robokit_client as rnc     # noqa: E402
+import seer_client as seer     # noqa: E402
 
 
 def _beams_to_points(beams, max_range=40.0):
@@ -87,8 +87,8 @@ class SeerScanBridge(QThread):
 
     def run(self):
         try:
-            client = rnc.RobokitClient(self._ip)
-        except (rnc.RobokitError, OSError) as exc:
+            client = seer.RobokitClient(self._ip)
+        except (seer.RobokitError, OSError) as exc:
             self.status.emit("connect failed: %s" % exc)
             self.connection_status_changed.emit(False, False)
             return
@@ -96,7 +96,7 @@ class SeerScanBridge(QThread):
         while not self._stop:
             try:
                 lasers = client.laser().get("lasers") or []
-            except (rnc.RobokitError, OSError) as exc:
+            except (seer.RobokitError, OSError) as exc:
                 self.status.emit("laser (1009) failed: %s" % exc)
                 self.connection_status_changed.emit(False, False)
                 self.msleep(300)
@@ -129,7 +129,7 @@ class SeerScanBridge(QThread):
     def _apply_to_model(self, client, x, y, yaw_deg):
         try:
             model = client.robot_model()          # 1500
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self.status.emit("model download (1500) failed: %s" % exc)
             return
         idx, dev_i = self._find_rear_laser(model)
@@ -141,7 +141,7 @@ class SeerScanBridge(QThread):
             return
         try:
             resp = client.upload_model(model)     # 4200
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self.status.emit("model upload (4200) failed: %s" % exc)
             return
         if resp.get("ret_code", 0) == 0:
