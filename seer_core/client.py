@@ -42,6 +42,7 @@ API_ROBOT_MODEL = 1500
 API_CONTROL_OWNER = 1060
 API_LOADED_MAP = 1300
 API_STATIONS = 1301
+API_MAP_MD5 = 1302
 API_LOCK = 4005
 API_UNLOCK = 4006
 API_STOP_MOTION = 2000
@@ -188,6 +189,16 @@ class RobokitClient:
     def loaded_map(self):
         """Query the loaded map name and stored map list (1300)."""
         return self.call("status", API_LOADED_MAP)
+
+    def map_md5(self, map_names):
+        """Query MD5 of stored maps (1302): {name: md5}.
+
+        Maps must exist on the robot; the md5 is of the robot's stored
+        map file, so it identifies the exact file the robot is using.
+        """
+        resp = self.call("status", API_MAP_MD5, {"map_names": map_names})
+        return {m.get("name"): m.get("md5")
+                for m in resp.get("map_info", []) or []}
 
     def laser(self):
         """Query laser point cloud (1009): {'lasers': [{beams, install_info}]}."""

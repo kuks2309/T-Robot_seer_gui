@@ -25,6 +25,7 @@ import threading
 import time
 
 from seer_core import client as seer
+from seer_core import geometry
 
 # Robokit API error codes (appendix/003-api-error-code.md)
 ERR_LOCKED = 40020          # "Control seized by another entity"
@@ -260,6 +261,8 @@ class SimRobot:
                 3002: self._h_resume,
                 3003: self._h_cancel,
                 1004: self._h_loc,
+                1100: self._h_all1,
+                1302: self._h_map_md5,
                 1005: self._h_speed,
                 seer.API_LASER: self._h_laser,
                 seer.API_BATTERY: self._h_battery,
@@ -580,6 +583,15 @@ class SimRobot:
         return {"x": x, "y": y, "angle": self.angle, "confidence": conf,
                 "current_station": self.at_station, "ret_code": 0}
 
+    def _h_all1(self, data):
+        # batch status (1100): pose(1004) + laser(1009) in one snapshot,
+        # like a real robot — locverify's recorder prefers this so the
+        # pose and scan cannot drift apart between two requests.
+        resp = dict(self._h_loc(None))
+        if (data or {}).get("return_laser", True):
+            resp.update(self._h_laser(None))
+        return resp
+
     def _h_battery(self, _):
         return {"battery_level": 0.87, "battery_temp": 30.0,
                 "charging": False, "voltage": 26.5, "current": 3.2,
@@ -622,6 +634,20 @@ class SimRobot:
     def _h_loaded_map(self, _):
         return {"current_map": self.map_name, "maps": [self.map_name],
                 "ret_code": 0}
+
+    def _h_map_md5(self, data):
+        # map MD5 (1302): fingerprint of the stored map "file". The sim has
+        # no file, so hash the canonical JSON of what 4011 would serve —
+        # consistent with a re-download, which is what Verify Map compares.
+        import hashlib
+        out = []
+        for name in (data or {}).get("map_names", []):
+            if name != self.map_name:
+                return {"ret_code": 1, "err_msg": "no such map: %s" % name}
+            body = json.dumps(self._h_download_map({"map_name": name}),
+                              sort_keys=True).encode()
+            out.append({"name": name, "md5": hashlib.md5(body).hexdigest()})
+        return {"map_info": out, "ret_code": 0}
 
     def _h_upload_map(self, data):
         """Push map (4010): store the whole smap and re-derive routing so a
@@ -702,11 +728,17 @@ class SimRobot:
         # colour split, like a real robot.
         beams = [{"angle": a, "dist": 2.0, "valid": True}
                  for a in range(-130, 131, 5)]
-        return {"lasers": [
+        lasers = [
             {"beams": beams,
              "install_info": {"x": 0.4, "y": -0.25, "yaw": -45.0}},
             {"beams": beams,
-             "install_info": {"x": -0.4, "y": 0.25, "yaw": 135.0}}],
+             "install_info": {"x": -0.4, "y": 0.25, "yaw": 135.0}}]
+        # real robots also return laser_beams: the same scan as [[x, y], ...]
+        # world coordinates (used by locverify's recorder); mirror that
+        x, y = self._pos_now()
+        pts = geometry.laser_world_points((x, y, self.angle), lasers)
+        return {"lasers": lasers,
+                "laser_beams": [[px, py] for px, py, _i in pts],
                 "ret_code": 0}
 
     def _h_nav_status(self, _):
