@@ -24,3 +24,5 @@ experiments/
 
 # in-progress API doc re-scrape (staging; not the published reference)
 references_rescrape_*/
+maps/sim/*.smap
+maps/sim/*.json
