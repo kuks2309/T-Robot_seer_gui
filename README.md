@@ -39,7 +39,7 @@ prints a warning.
 
 ```bash
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -p "test_*.py"
-# unit + SIL + GUI, 125 tests (7 client / 21 SIL / 97 GUI)
+# unit + SIL + GUI, 136 tests (7 client / 21 SIL / 108 GUI)
 ```
 
 `test_seer_client.py` runs a mock Robokit TCP server speaking the real
@@ -95,18 +95,32 @@ can be written against those refusals without a robot on the bench:
   8 threads corrupts its own serial matching. That failure is the point: the
   bridge must give the client to exactly one worker thread.
 
+## Loc Verify (위치추정 검증)
+
+Seer 가 보고한 pose 를 비트일치 관측모델(seercmp)로 검산하는 도구는
+**`~/Project/jsy/seer_localization_verify` 프로젝트로 이관**되었다
+(CLI `python3 -m locverify`, GUI `python3 seer_verify_gui.py`, 그래프 포함
+— 사용법은 그쪽 README 참조). 그 도구는 이 저장소의 `seer_core`
+(client/smap/geometry/model)와 `seer_sim`·`scroll_guard` 를 sys.path 로
+참조한다(단일 근원 유지) — 이 저장소를 옮기면 `$SEER_GUI_DIR` 로 위치를
+알려줄 것. 시뮬레이터의 1100 배치·`laser_beams` 응답은 그 검증 도구의
+SIL(Software-In-the-Loop) 테스트가 사용한다.
+
 ## Control UI (seer_gui.py)
 
-Standalone PyQt5 app (independent of any ROS/T-AMR UI), three tabs on one
-worker thread:
+Standalone PyQt5 app (independent of any ROS/T-AMR UI); the tabs below share
+one worker thread:
 
 ```bash
 python3 seer_gui.py 127.0.0.1        # or omit the IP to get a prompt
 ```
 
 - **Map**: downloads the loaded map (1300 -> 4011, config port 19207); draws
-  the point cloud, path edges, station nodes (1301 authoritative; ChargePoint
-  amber) and the live robot pose (1004, 200 ms poll). Click a node -> confirm
+  the point cloud, path edges and **the map's advanced points as-is**
+  (LocationMark blue, ChargePoint amber, LandMark gray — LandMark 는 경유점이라
+  클릭해도 이동하지 않음) and the live robot pose (1004, 200 ms poll).
+  **Verify Map** 버튼은 GUI 에 떠 있는 맵과 로봇에 로드된 맵의 일치를
+  검사한다(이름 1300 + 내용 4011 재다운로드 대조 + 로봇 파일 MD5 1302). Click a node -> confirm
   -> 3051 path navigation (robot auto-routes); the planned route is
   highlighted green. Wheel = zoom, drag = pan.
 - **Task Chain**: add stations in the order you want, reorder (Up/Down),
@@ -116,6 +130,14 @@ python3 seer_gui.py 127.0.0.1        # or omit the IP to get a prompt
   Cancel sends 3003.
 - **Robot Status**: battery/charging/voltage (1007), position/angle/current
   station (1004), navigation status + target (1020), localization (1021).
+
+위치추정 검증(Loc Verify)은 `~/Project/jsy/seer_localization_verify`
+프로젝트의 `seer_verify_gui.py` 로 실행한다 — 위 "Loc Verify" 절 참조.
+
+seer_gui(와 seer_localization_verify 의 검증 GUI)는 `scroll_guard.py` 를
+앱 전역에 설치해 **스핀박스 위에서 휠을
+굴려도 값이 바뀌지 않는다** (스크롤 오조작으로 캘리브레이션 TF·수집
+설정이 틀어지는 사고 방지 — 값 변경은 타이핑·▲▼ 버튼만).
 
 `parse_smap()` returns (points, curves, stations, graph); field names verified
 against a real robot map (260709_test.smap, header v1.0.6). The graph is used

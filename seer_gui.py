@@ -18,6 +18,7 @@ signals/queue only.
 """
 
 import math
+import os
 import queue
 import signal
 import sys
@@ -26,13 +27,18 @@ import time
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPointF, QRectF
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF, QFont, QKeySequence
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
-                             QDoubleSpinBox, QHBoxLayout, QInputDialog, QLabel,
-                             QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                             QPlainTextEdit, QPushButton, QSpinBox, QTabBar,
-                             QTabWidget, QVBoxLayout, QWidget, QGridLayout,
-                             QGroupBox, QShortcut)
+                             QDoubleSpinBox, QFileDialog, QHBoxLayout,
+                             QInputDialog, QLabel, QLineEdit, QListWidget,
+                             QMainWindow, QMessageBox, QPlainTextEdit,
+                             QPushButton, QSpinBox, QTabBar, QTabWidget,
+                             QVBoxLayout, QWidget, QGridLayout, QGroupBox,
+                             QShortcut)
 
 from seer_core import client as seer
+import scroll_guard
+
+# 프로젝트 루트 (log/·maps/ 기본 저장 위치 기준)
+_PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 from calibration_tab import CalibrationTab
 
 
@@ -78,6 +84,7 @@ class RobotWorker(QThread):
     map_scanned = pyqtSignal(dict)                # built map after end SLAM
     confidence = pyqtSignal(float)                # localization confidence (1004)
     lasers_raw = pyqtSignal(list)                 # raw 1009 lasers for calib
+    map_verified = pyqtSignal(dict)               # Verify Map result (1302/4011)
     error = pyqtSignal(str)
 
     # Commands that drive or reconfigure the robot. The robot only enforces its
@@ -186,6 +193,10 @@ class RobotWorker(QThread):
     def request_pull_map(self, path):
         self._cmds.put(("pull_map", path))
 
+    def request_verify_map(self, info):
+        """GUI 에 떠 있는 맵(raw dict/이름/로컬 경로)과 로봇 맵의 일치 검사."""
+        self._cmds.put(("verify_map", info))
+
     def request_push_map(self, smap):
         self._cmds.put(("push_map", smap))
 
@@ -268,7 +279,10 @@ class RobotWorker(QThread):
             points, curves, map_stations, graph = parse_smap(raw)
         except (seer.RobokitError, ValueError) as exc:
             self.error.emit("map download failed (drawing stations only): %s" % exc)
-        stations = client.stations() or map_stations  # 1301 is authoritative
+        # 화면은 받아온 맵 그대로 그린다 — LandMark 등 1301(스테이션 목록)에
+        # 안 나오는 advanced point 도 표시해 '끝점 없는 경로'가 생기지 않게.
+        # 1301 은 맵 다운로드가 실패했을 때의 폴백으로만 쓴다.
+        stations = map_stations or client.stations()
         self.map_loaded.emit({"name": name, "points": points, "curves": curves,
                               "stations": stations, "graph": graph,
                               "raw": raw})   # full smap for the node/path editor
@@ -552,6 +566,50 @@ class RobotWorker(QThread):
                             self._log("  rear lidar calibrated & uploaded (4200)")
                     else:
                         self._log("  could not set rear lidar params")
+                elif cmd == "verify_map":
+                    import hashlib
+                    import json as _json
+
+                    def _canon_md5(d):
+                        # 프레이밍 필드 제거 후 정규화 직렬화 — 재직렬화
+                        # 차이에 흔들리지 않는 내용 지문
+                        if not isinstance(d, dict):
+                            return None
+                        d = {k: v for k, v in d.items()
+                             if k not in ("ret_code", "err_msg", "create_on")}
+                        return hashlib.md5(_json.dumps(
+                            d, sort_keys=True, ensure_ascii=False)
+                            .encode()).hexdigest()
+
+                    info = arg or {}
+                    res = {"gui_name": info.get("name", "")}
+                    robot_name = client.loaded_map().get("current_map", "")
+                    res["robot_name"] = robot_name
+                    try:
+                        res["robot_md5"] = client.map_md5(
+                            [robot_name]).get(robot_name)
+                    except (seer.RobokitError, OSError) as exc:
+                        res["robot_md5"] = None
+                        self._log("map md5 (1302) failed: %s" % exc)
+                    fresh = client.download_map(robot_name)
+                    res["match_name"] = (info.get("name", "") == robot_name)
+                    res["match_content"] = (
+                        _canon_md5(info.get("raw")) == _canon_md5(fresh)
+                        and info.get("raw") is not None)
+                    lp = info.get("local_path") or ""
+                    if lp:                       # 로컬 파일이면 바이트 지문도
+                        try:
+                            with open(lp, "rb") as f:
+                                res["local_md5"] = hashlib.md5(
+                                    f.read()).hexdigest()
+                        except OSError:
+                            res["local_md5"] = None
+                    self._log("→ verify map: gui='%s' robot='%s' name %s, "
+                              "content %s"
+                              % (res["gui_name"], robot_name,
+                                 "OK" if res["match_name"] else "DIFF",
+                                 "OK" if res["match_content"] else "DIFF"))
+                    self.map_verified.emit(res)
                 elif cmd == "pull_map":
                     import json as _json
                     name = client.loaded_map().get("current_map", "") or ""
@@ -654,6 +712,7 @@ class MapView(QWidget):
     PATH = QColor("#3d4450")
     STATION = QColor("#3b82f6")
     CHARGER = QColor("#f59e0b")
+    LANDMARK = QColor("#94a3b8")   # 회색 — 이동 목적지가 아닌 경유/기준점
     ROBOT = QColor("#ef4444")
     TEXT = QColor("#e5e7eb")
 
@@ -1161,8 +1220,11 @@ class MapView(QWidget):
             connected.add(b)
         for s in self.stations:
             sx, sy = self.w2s(s["x"], s["y"])
-            charger = "charge" in s.get("type", "").lower()
-            color = self.CHARGER if charger else self.STATION
+            typ = s.get("type", "").lower()
+            charger = "charge" in typ
+            landmark = "landmark" in typ      # 경유점 — 회색으로 구분
+            color = (self.CHARGER if charger
+                     else self.LANDMARK if landmark else self.STATION)
             if s["id"] in chain_order:
                 color = self.CHAIN
             elif s["id"] == self.target or s["id"] in self.route:
@@ -1319,7 +1381,7 @@ class MapTab(QWidget):
         self.wspeed.setRange(0.0, 180.0)
         self.wspeed.setSingleStep(5.0)
         self.wspeed.setValue(30.0)
-        self.wspeed.setSuffix(" deg/s")
+        self.wspeed.setSuffix(" °/s")
         self.wspeed.setToolTip("max angular (rotation) speed for the next "
                                "move; 0 = use the map's configured speed")
         # Free / Path nav mode toggles: at most one active, both may be off.
@@ -1354,11 +1416,16 @@ class MapTab(QWidget):
                                  "save it as a local .smap file, and redraw "
                                  "it on screen")
         self.push_map = QPushButton("Push Map")
-        self.push_map.setToolTip("upload a local .smap file to the robot "
-                                 "and apply it (4010)")
+        self.push_map.setToolTip("GUI 에 떠 있는 맵(편집 중이면 편집본)을 "
+                                 "로봇에 올리고 적용 (4010). 로컬 파일을 "
+                                 "올리려면 Load Map 으로 먼저 띄운 뒤 Push")
         self.load_map = QPushButton("Load Map")
         self.load_map.setToolTip("open a local .smap file and display it "
                                  "(does not upload to the robot)")
+        self.verify_map = QPushButton("Verify Map")
+        self.verify_map.setToolTip("GUI 에 떠 있는 맵과 로봇에 로드된 맵이 "
+                                   "같은지 검사 — 이름(1300)·내용(4011 "
+                                   "재다운로드 비교)·로봇 파일 MD5(1302)")
         self.map_start = QPushButton("Start Mapping")
         self.map_start.setToolTip("start SLAM map scanning (6100); a mapping-"
                                   "parameters dialog opens, then drive with jog")
@@ -1387,8 +1454,8 @@ class MapTab(QWidget):
         self.jog_ang = QDoubleSpinBox()
         self.jog_ang.setRange(0.0, 90.0)
         self.jog_ang.setSingleStep(5.0)
-        self.jog_ang.setValue(30.0)
-        self.jog_ang.setSuffix(" deg/s")
+        self.jog_ang.setValue(10.0)
+        self.jog_ang.setSuffix(" °/s")
         self.jog_ang.setToolTip("jog rotation speed")
 
         top = QHBoxLayout()
@@ -1403,6 +1470,7 @@ class MapTab(QWidget):
         top.addWidget(self.push_map)
         top.addWidget(self.pull_map)
         top.addWidget(self.load_map)
+        top.addWidget(self.verify_map)
         top.addStretch(1)
         top.addWidget(self.map_start)
         top.addWidget(self.map_save)
@@ -1420,6 +1488,7 @@ class MapTab(QWidget):
 
         # --- node/path editor ---------------------------------------------
         self._raw_smap = None                   # last downloaded map
+        self._local_map_path = ""               # Load Map 로 연 로컬 파일 경로
         self._edit_smap = None                  # working copy being edited
         self._sel_node = None                   # selected node name (panel)
         self._undo_stack = []                   # snapshots for Undo (Ctrl+Z)
@@ -1600,6 +1669,7 @@ class MapTab(QWidget):
         self.pull_map.clicked.connect(self._pull_map)
         self.push_map.clicked.connect(self._push_map)
         self.load_map.clicked.connect(self._load_map_file)
+        self.verify_map.clicked.connect(self._verify_map)
         self.map_start.clicked.connect(self._start_mapping)
         self.map_save.clicked.connect(self._save_map)
         self.map_complete.clicked.connect(self._complete_scan)
@@ -1686,10 +1756,13 @@ class MapTab(QWidget):
             self.view.set_laser([])
 
     def _pull_map(self):
-        from PyQt5.QtWidgets import QFileDialog
-        name = self.shared.get("map_name") or "map"
+        maps_dir = os.path.join(_PROJECT_DIR, "maps")
+        os.makedirs(maps_dir, exist_ok=True)
+        # 기본 파일명 = 받은 시각 (map 이름은 파일 안에 이미 들어있다)
+        default = os.path.join(maps_dir,
+                               time.strftime("%Y%m%d_%H%M%S.smap"))
         path, _ = QFileDialog.getSaveFileName(
-            self, "Pull map from robot (4011)", name + ".smap",
+            self, "Pull map from robot (4011)", default,
             "SEER map (*.smap *.json);;All (*)")
         if not path:
             return
@@ -1697,28 +1770,39 @@ class MapTab(QWidget):
         self.hint.setText("pulling map (4011) -> %s (also redrawing)" % path)
 
     def _push_map(self):
-        from PyQt5.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Push map file to robot (4010)", "",
-            "SEER map (*.smap *.json);;All (*)")
-        if not path:
+        """GUI 에 떠 있는 맵(편집 중이면 편집본)을 로봇에 올린다 (4010).
+
+        파일 선택 없음 — 화면에 보이는 그 맵이 올라간다. 로컬 파일을
+        올리려면 먼저 Load Map 으로 화면에 띄운 뒤 Push 한다.
+        """
+        smap = self._cur_smap()
+        if not smap:
+            self.hint.setText("push: no map on screen yet")
             return
-        try:
-            import json as _json
-            with open(path, encoding="utf-8") as f:
-                smap = _json.load(f)
-        except (OSError, ValueError) as exc:
-            self.hint.setText("push aborted, cannot read file: %s" % exc)
-            return
+        md = smap_metadata(smap)
+        name = md.get("name") or self.shared.get("map_name", "") or "(이름 없음)"
         if QMessageBox.question(
                 self, "Push map",
-                "Upload this map to the robot and apply it (4010)?\n%s\n"
-                "The robot stores/switches to this map — make sure it is safe."
-                % path,
+                "GUI 에 떠 있는 맵을 로봇에 올리고 적용할까요 (4010)?\n\n"
+                "맵: %s\n점 %s · 노드 %s · 경로 %s\n\n"
+                "로봇이 이 맵을 저장하고 전환합니다 — 안전을 확인하세요."
+                % (name, md.get("spots"), md.get("locations"),
+                   md.get("paths")),
                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         self.worker.request_push_map(smap)
-        self.hint.setText("push requested (4010): %s" % path)
+        self.hint.setText("push requested (4010): %s" % name)
+
+    def _verify_map(self):
+        """GUI 에 떠 있는 맵과 로봇에 로드된 맵의 일치 검사를 요청."""
+        if self._raw_smap is None:
+            self.hint.setText("verify: no map on screen yet")
+            return
+        self.worker.request_verify_map({
+            "name": self.shared.get("map_name", ""),
+            "raw": self._raw_smap,
+            "local_path": self._local_map_path})
+        self.hint.setText("verifying map against robot…")
 
     def _load_map_file(self):
         """Open a local .smap file and display it (no upload to the robot)."""
@@ -1738,9 +1822,11 @@ class MapTab(QWidget):
             self.hint.setText("load aborted, cannot read map: %s" % exc)
             return
         name = smap_metadata(raw).get("name") or os.path.basename(path)
+        self._local_map_path = path             # Verify Map 의 바이트 비교용
         self.local_map_loaded.emit({"name": name, "points": points,
                                     "curves": curves, "stations": stations,
-                                    "graph": graph, "raw": raw})
+                                    "graph": graph, "raw": raw,
+                                    "local_path": path})
         self.hint.setText("loaded local map: %s" % path)
 
     # -- SLAM mapping ------------------------------------------------------
@@ -2469,6 +2555,13 @@ class MapTab(QWidget):
         # no nav mode selected -> clicking a node just shows it, never moves
         if not (self.nav_free.isChecked() or self.nav_path.isChecked()):
             return
+        # LandMark 는 경로 경유/기준점 — 로봇의 스테이션 목록(1301)에 없어
+        # 이동 목적지로 보낼 수 없다 (맵 기준 렌더라 화면에는 보임)
+        s_info = self.view.by_id.get(station_id) or {}
+        if "landmark" in s_info.get("type", "").lower():
+            self.hint.setText("%s 는 LandMark(경유점) — 이동 목적지가 "
+                              "아닙니다" % station_id)
+            return
         speed = self.speed.value()
         wspeed_deg = self.wspeed.value()
         # API wants max_wspeed in rad/s; the UI takes deg/s
@@ -2500,12 +2593,12 @@ class MapTab(QWidget):
         if speed:
             limits.append("%.1f m/s" % speed)
         if wspeed_deg:
-            limits.append("%.0f deg/s" % wspeed_deg)
+            limits.append("%.0f °/s" % wspeed_deg)
         if QMessageBox.question(
                 self, "Navigate",
                 "Move to '%s' via Path Nav%s?"
                 % (station_id,
-                   " at " + ", ".join(limits) if limits else ""),
+                   " (limit " + ", ".join(limits) + ")" if limits else ""),
                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         # Path Nav: the robot reports its real path (1020) while running; this
@@ -2861,11 +2954,15 @@ class LogTab(QWidget):
         self.view.setStyleSheet("font-family:monospace;")
         self.autoscroll = QCheckBox("auto-scroll")
         self.autoscroll.setChecked(True)
+        save = QPushButton("Save")
+        save.setToolTip("로그 내용을 파일로 저장 (기본 위치 log/ 폴더)")
+        save.clicked.connect(self._save)
         clear = QPushButton("Clear")
         clear.clicked.connect(self.view.clear)
         top = QHBoxLayout()
         top.addWidget(self.autoscroll)
         top.addStretch(1)
+        top.addWidget(save)
         top.addWidget(clear)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
@@ -2876,6 +2973,24 @@ class LogTab(QWidget):
         if self.autoscroll.isChecked():
             self.view.verticalScrollBar().setValue(
                 self.view.verticalScrollBar().maximum())
+
+    def _save(self):
+        text = self.view.toPlainText()
+        if not text.strip():
+            return
+        log_dir = os.path.join(_PROJECT_DIR, "log")
+        os.makedirs(log_dir, exist_ok=True)
+        default = os.path.join(log_dir,
+                               time.strftime("seer_gui_%Y%m%d_%H%M%S.log"))
+        path, _ = QFileDialog.getSaveFileName(self, "로그 저장", default,
+                                              "Log (*.log);;All (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError as exc:
+            self.append("[log save failed] %s" % exc)
 
 
 class ModelView(QWidget):
@@ -3373,6 +3488,7 @@ class MainWindow(QMainWindow):
         w.connected.connect(self._on_connected)
         w.slam.connect(self.map_tab.on_slam)
         w.map_scanned.connect(self.map_tab.on_map_scanned)
+        w.map_verified.connect(self._on_map_verified)
         w.lasers_raw.connect(self.calib_tab.bridge.on_lasers)
         self.calib_tab.bridge.apply_requested.connect(self._calib_apply)
         # persistent localization-confidence readout on the status bar
@@ -3415,12 +3531,40 @@ class MainWindow(QMainWindow):
     def _on_map(self, data):
         self.map_tab.view.set_map(data)
         self.map_tab.set_raw_smap(data.get("raw"))
+        # 로봇에서 받은 맵이면 로컬 파일 추적 해제 (Verify Map 바이트 비교용)
+        self.map_tab._local_map_path = data.get("local_path", "")
         self.shared["graph"] = data.get("graph", {})
         self.shared["map_name"] = data.get("name", "")
         self.chain_tab.set_stations([s["id"] for s in data["stations"]])
         self.statusBar().showMessage(
             "map: %s  (stations: %d, points: %d)"
             % (data["name"], len(data["stations"]), len(data["points"])), 0)
+
+    def _on_map_verified(self, r):
+        """Verify Map 결과 — 이름·내용 비교 + 로봇 파일 MD5 표시."""
+        name_ok = bool(r.get("match_name"))
+        content_ok = bool(r.get("match_content"))
+        ok = name_ok and content_ok
+        lines = ["GUI 맵:  %s" % (r.get("gui_name") or "(이름 없음)"),
+                 "로봇 맵: %s" % (r.get("robot_name") or "(없음)"),
+                 "",
+                 "이름 비교: %s" % ("일치" if name_ok else "불일치"),
+                 "내용 비교: %s (4011 재다운로드 대조)"
+                 % ("일치" if content_ok else "불일치")]
+        if r.get("robot_md5"):
+            lines.append("로봇 파일 MD5(1302): %s" % r["robot_md5"])
+        if r.get("local_md5"):
+            same = r.get("local_md5") == r.get("robot_md5")
+            lines.append("로컬 파일 MD5: %s%s"
+                         % (r["local_md5"],
+                            "  (로봇 파일과 바이트 동일)" if same else ""))
+        msg = "\n".join(lines)
+        if ok:
+            QMessageBox.information(self, "Verify Map", "✅ 일치\n\n" + msg)
+        else:
+            QMessageBox.warning(self, "Verify Map", "⚠ 불일치\n\n" + msg)
+        self.statusBar().showMessage(
+            "Verify Map: %s" % ("일치" if ok else "불일치"), 8000)
 
     def _on_pose(self, _x, _y, _a, station):
         if station:
@@ -3629,6 +3773,7 @@ def install_sigint(win):
 
 def main(argv):
     app = QApplication(argv)
+    guard = scroll_guard.install(app)   # noqa: F841 — 참조 유지
     ip = argv[1] if len(argv) > 1 else None
     if not ip:
         ip, ok = QInputDialog.getText(None, "Robokit Control", "robot IP:")

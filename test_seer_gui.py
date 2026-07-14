@@ -4,6 +4,7 @@
 import json
 import math
 import os
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -1589,6 +1590,120 @@ class TaskChainSendTest(unittest.TestCase):
         _, loop, count = self.worker.sent
         self.assertTrue(loop)
         self.assertEqual(count, 3)
+
+
+class MapNodesAndVerifyTest(unittest.TestCase):
+    """맵 기준 노드 렌더(LandMark 포함) + LandMark 네비 가드 + Verify Map."""
+
+    SMAP = os.path.join(os.path.dirname(__file__), "maps", "sim",
+                        "pulled_260709_test.smap")
+
+    def setUp(self):
+        if not os.path.isfile(self.SMAP):
+            self.skipTest("real smap fixture not available")
+        with open(self.SMAP, encoding="utf-8") as f:
+            smap = json.load(f)
+        self.robot = SimRobot(smap=smap, speed=50.0, reloc_time=0.05,
+                              log=_quiet)
+        self.server = SimServer(self.robot, ports={
+            "status": 0, "control": 0, "nav": 0, "config": 0}).start()
+        self.win = seer_gui.MainWindow("127.0.0.1", ports=self.server.bound)
+        # 맵 로드(map_loaded 시그널 처리) 대기
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            _app.processEvents()
+            if self.win.map_tab.view.stations:
+                break
+            time.sleep(0.02)
+
+    def tearDown(self):
+        self.win.worker.stop()
+        self.win.worker.wait(2000)
+        self.server.close()
+
+    def test_nodes_come_from_downloaded_map(self):
+        """1301 에 없는 LandMark(LM7/LM8)도 받아온 맵대로 그려진다."""
+        by_id = self.win.map_tab.view.by_id
+        self.assertIn("LM7", by_id)                    # LandMark
+        self.assertIn("LM8", by_id)
+        self.assertIn("landmark", by_id["LM7"]["type"].lower())
+        self.assertIn("LM1", by_id)                    # LocationMark 도 유지
+        # 스테이션 목록(1301)은 6개뿐 — 맵 기준이므로 8개가 그려져야 한다
+        self.assertGreaterEqual(len(by_id), 8)
+
+    def test_landmark_click_does_not_navigate(self):
+        self.win.map_tab.nav_path.setChecked(True)
+        before = self.win.worker._cmds.qsize()
+        self.win.map_tab._on_click("LM7")
+        _app.processEvents()
+        self.assertEqual(self.win.worker._cmds.qsize(), before)  # goto 없음
+        self.assertIn("LandMark", self.win.map_tab.hint.text())
+
+    def test_verify_map_matches_after_pull(self):
+        """로봇에서 받아온 맵은 Verify Map 에서 이름·내용 일치."""
+        got = []
+        self.win.worker.map_verified.disconnect(self.win._on_map_verified)
+        self.win.worker.map_verified.connect(got.append)
+        self.win.map_tab._verify_map()
+        deadline = time.monotonic() + 10.0
+        while not got and time.monotonic() < deadline:
+            _app.processEvents()
+            time.sleep(0.02)
+        self.assertTrue(got, "map_verified 미수신")
+        r = got[0]
+        self.assertTrue(r["match_name"], r)
+        self.assertTrue(r["match_content"], r)
+        self.assertTrue(r.get("robot_md5"))            # 1302 지문 수신
+
+
+class LogTabSaveTest(unittest.TestCase):
+    """Log 탭 Save 버튼: 내용을 지정 파일로 저장한다."""
+
+    def test_save_writes_file(self):
+        tab = seer_gui.LogTab()
+        tab.append("line-1")
+        tab.append("line-2")
+        fd, path = tempfile.mkstemp(suffix=".log")
+        os.close(fd)
+        os.unlink(path)
+        with mock.patch.object(seer_gui.QFileDialog, "getSaveFileName",
+                               return_value=(path, "")):
+            tab._save()
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("line-1", text)
+            self.assertIn("line-2", text)
+        finally:
+            if os.path.isfile(path):
+                os.unlink(path)
+
+
+class WheelGuardTest(unittest.TestCase):
+    """앱 전역 휠 가드: 스핀박스 위 휠이 값을 바꾸지 않는다."""
+
+    def _wheel(self, widget):
+        from PyQt5.QtCore import QPoint, QPointF, Qt
+        from PyQt5.QtGui import QWheelEvent
+        ev = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(),
+                         QPoint(0, 120), Qt.NoButton, Qt.NoModifier,
+                         Qt.ScrollUpdate, False)
+        _app.sendEvent(widget, ev)
+
+    def test_wheel_blocked_on_spinbox(self):
+        import scroll_guard
+        from PyQt5.QtWidgets import QSpinBox
+        sb = QSpinBox()
+        sb.setRange(0, 100)
+        sb.setValue(50)
+        self._wheel(sb)
+        self.assertEqual(sb.value(), 51)   # 가드 전: 휠이 값을 올린다
+        guard = scroll_guard.install(_app)
+        try:
+            self._wheel(sb)
+            self.assertEqual(sb.value(), 51)   # 가드 후: 그대로
+        finally:
+            _app.removeEventFilter(guard)      # 다른 테스트에 영향 없게
 
 
 if __name__ == "__main__":

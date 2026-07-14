@@ -12,6 +12,10 @@ __pycache__/
 calibration_result.yaml
 scanned.smap
 edited.smap
+
+# saved logs (keep the folder, ignore its contents)
+log/*
+!log/.gitkeep
 .omc/
 
 # local-only map/model fixtures (real robot data — never commit)
