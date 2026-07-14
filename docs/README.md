@@ -7,6 +7,7 @@ SEER Robokit TCP/IP API (Transmission Control Protocol / Internet Protocol, Appl
 | 폴더 / 문서 | 역할 |
 |---|---|
 | [usage/](usage/README.md) | 설치 · 실행 · SIL 사용법 |
+| [architecture/](architecture/README.md) | 구조 · 설계 방향 (의견 · 검토 자료, 결정은 adr/) |
 | [code_updates/](code_updates/README.md) | 코드 변경 · 개발 기록 (시간 누적, 최신 위) |
 
 ## 관련 자산
