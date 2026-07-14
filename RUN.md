@@ -54,20 +54,15 @@ pkill -f seer_sim.py
 
 
 ────────────────────────────────────────
-[D] 2D 라이다 캘리브레이션 (독립 실행, ROS 없음)
+[D] 2D 라이다 캘리브레이션
 ────────────────────────────────────────
-# 원본 lidar_calibration_2d UI를 ROS만 빼고 그대로 독립 실행.
-# 라이다는 SEER 1009 API로 받고, 결과는 모델(4200)에 반영.
-cd ~/Project/jsy/T-Robot_seer_gui/lidar_cal2d
-python3 calibrate.py <로봇IP>          # 예: python3 calibrate.py <robot_ip>
-# IP 없이 켜면 입력창이 뜸: python3 calibrate.py
+# 본 UI의 Calibration 탭에서 수행 (독립 실행판은 제거됨).
+# 라이다는 본 UI 워커의 1009 스트림으로 받고, 결과는 모델(4200)에 반영.
+# 계산 로직은 seer_core/calib (Qt-free), 화면은 seer_gui_calib 패키지.
 #
 # 사용: (스캔 뜨면) Load Initial TF → 겹치는 영역에 Add Region 여러 개
 #       → Run Calibration → Results 확인 → Apply(모델 4200) / Save Results(YAML)
 #       Check Symmetry / Mirror Front→Rear 로 대칭 검토
-#
-# (참고) T-Robot_seer_gui 본 UI의 Calibration 탭도 이 원본 UI를 그대로 임베드함
-#        (라이다는 본 UI 워커의 1009 스트림으로 먹임). 독립 실행은 위 calibrate.py.
 
 
 ────────────────────────────────────────

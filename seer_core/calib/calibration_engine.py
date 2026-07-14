@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
-Calibration Orchestration Module (merged_lidar-centric).
+Calibration Orchestration Module (merged_lidar-centric, Qt-free).
+
+Ported from lidar_cal2d/calibration_engine.py: the QObject/pyqtSignal
+notifications became plain constructor-injected callbacks so this module
+obeys the seer_core no-Qt invariant. The GUI wraps the callbacks with Qt
+signals (seer_gui_calib.calibration_window) to keep cross-thread delivery.
+Algorithm (region ICP + MAD outlier rejection + median aggregation) unchanged.
 
 Workflow:
 1. Raw scan points (sensor-local) + jog transforms (merged→front, merged→rear)
@@ -11,13 +17,13 @@ Workflow:
 """
 
 import math
-import numpy as np
-from typing import List
-from PyQt5.QtCore import QObject, pyqtSignal
+from typing import Callable, List, Optional
 
-from icp_algorithm import ICPConfig, CalibrationResult, align_svd_icp
-from region_manager import Region, filter_points
-from tf_calculator import (
+import numpy as np
+
+from seer_core.calib.icp_algorithm import ICPConfig, CalibrationResult, align_svd_icp
+from seer_core.calib.region_manager import Region, filter_points
+from seer_core.calib.tf_calculator import (
     transform_points_2d,
     TFTransform2D,
     CalibrationOutput,
@@ -27,24 +33,30 @@ from tf_calculator import (
 )
 
 
-class CalibrationEngine(QObject):
+def _noop(*_args):
+    pass
+
+
+class CalibrationEngine:
     """
     Orchestrates multi-region calibration in merged_lidar frame.
 
-    Signals:
-        region_result_ready: (region_index, CalibrationResult)
-        calibration_complete: (CalibrationOutput)
-        calibration_error: error message
-        progress_updated: status text
+    Callbacks (all optional; called from whatever thread runs run_calibration):
+        on_region_result(region_index, CalibrationResult)
+        on_complete(CalibrationOutput)
+        on_error(error message)
+        on_progress(status text)
     """
 
-    region_result_ready = pyqtSignal(int, object)
-    calibration_complete = pyqtSignal(object)
-    calibration_error = pyqtSignal(str)
-    progress_updated = pyqtSignal(str)
-
-    def __init__(self):
-        super().__init__()
+    def __init__(self,
+                 on_region_result: Optional[Callable[[int, CalibrationResult], None]] = None,
+                 on_complete: Optional[Callable[[CalibrationOutput], None]] = None,
+                 on_error: Optional[Callable[[str], None]] = None,
+                 on_progress: Optional[Callable[[str], None]] = None):
+        self._on_region_result = on_region_result or _noop
+        self._on_complete = on_complete or _noop
+        self._on_error = on_error or _noop
+        self._on_progress = on_progress or _noop
         self._last_output = None
 
     @property
@@ -73,39 +85,39 @@ class CalibrationEngine(QObject):
             config: ICPConfig
         """
         try:
-            self.progress_updated.emit("Transforming scans to merged_lidar frame...")
+            self._on_progress("Transforming scans to merged_lidar frame...")
 
             # Transform raw points to merged_lidar frame
             front_merged = transform_points_2d(raw_front, jog_front)
             rear_merged = transform_points_2d(raw_rear, jog_rear)
 
             if front_merged is None or len(front_merged) == 0:
-                self.calibration_error.emit("No front scan points available")
+                self._on_error("No front scan points available")
                 return
             if rear_merged is None or len(rear_merged) == 0:
-                self.calibration_error.emit("No rear scan points available")
+                self._on_error("No rear scan points available")
                 return
 
-            self.progress_updated.emit(
+            self._on_progress(
                 f"Points in merged frame: front={len(front_merged)}, rear={len(rear_merged)}")
 
             region_results = []
 
             for i, region in enumerate(regions):
-                self.progress_updated.emit(
+                self._on_progress(
                     f"Processing region {i+1}/{len(regions)}: {region.label}")
 
                 filtered_front = filter_points(front_merged, region)
                 filtered_rear = filter_points(rear_merged, region)
 
                 if len(filtered_front) < config.min_correspondences:
-                    self.progress_updated.emit(
+                    self._on_progress(
                         f"Region {i+1} skipped: front points "
                         f"({len(filtered_front)} < {config.min_correspondences})")
                     continue
 
                 if len(filtered_rear) < config.min_correspondences:
-                    self.progress_updated.emit(
+                    self._on_progress(
                         f"Region {i+1} skipped: rear points "
                         f"({len(filtered_rear)} < {config.min_correspondences})")
                     continue
@@ -113,23 +125,23 @@ class CalibrationEngine(QObject):
                 # ICP: rear (source) -> front (target) in merged frame
                 result = align_svd_icp(filtered_rear, filtered_front, config)
 
-                self.region_result_ready.emit(i, result)
+                self._on_region_result(i, result)
                 region_results.append(result)
 
                 status = "converged" if result.converged else "did not converge"
-                self.progress_updated.emit(
+                self._on_progress(
                     f"Region {i+1} {status}: "
                     f"dx={result.dx:.4f}, dy={result.dy:.4f}, "
-                    f"dyaw={math.degrees(result.dyaw):.3f}\u00b0, "
+                    f"dyaw={math.degrees(result.dyaw):.3f}°, "
                     f"mean_dist={result.mean_correspondence_distance:.4f}")
 
             converged_results = [r for r in region_results if r.converged]
 
             if len(converged_results) == 0:
-                self.calibration_error.emit("No regions converged successfully")
+                self._on_error("No regions converged successfully")
                 return
 
-            self.progress_updated.emit(
+            self._on_progress(
                 f"Aggregating {len(converged_results)} converged regions...")
 
             dx_values = [r.dx for r in converged_results]
@@ -143,10 +155,10 @@ class CalibrationEngine(QObject):
             corr_dist_filtered = self.reject_outliers_mad(corr_dist_values)
 
             if not dx_filtered or not dy_filtered or not dyaw_filtered:
-                self.calibration_error.emit("All results rejected as outliers")
+                self._on_error("All results rejected as outliers")
                 return
 
-            self.progress_updated.emit(
+            self._on_progress(
                 f"Outlier rejection: kept {len(dx_filtered)}/{len(dx_values)} results")
 
             med_dx = compute_median(dx_filtered)
@@ -162,13 +174,13 @@ class CalibrationEngine(QObject):
 
             self._last_output = output
 
-            self.progress_updated.emit("Calibration complete!")
-            self.calibration_complete.emit(output)
+            self._on_progress("Calibration complete!")
+            self._on_complete(output)
 
         except Exception as e:
             error_msg = f"Calibration failed: {str(e)}"
-            self.progress_updated.emit(error_msg)
-            self.calibration_error.emit(error_msg)
+            self._on_progress(error_msg)
+            self._on_error(error_msg)
 
     @staticmethod
     def reject_outliers_mad(values: List[float], threshold: float = 2.0) -> List[float]:
@@ -187,4 +199,4 @@ class CalibrationEngine(QObject):
 
     def save_results(self, output: CalibrationOutput, filepath: str):
         save_calibration_yaml(output, filepath)
-        self.progress_updated.emit(f"Results saved to {filepath}")
+        self._on_progress(f"Results saved to {filepath}")

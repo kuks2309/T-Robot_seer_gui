@@ -13,6 +13,9 @@ Layers:
   model     - robot model (1500): chassis, lidars, wheels
   geometry  - coordinate transforms (laser beams -> world points)
   routing   - route preview over the map's path graph
+  calib     - 2D lidar extrinsic calibration (region ICP, TF math)
+              NOT imported eagerly here: it needs scipy, so import it
+              explicitly (`from seer_core.calib import ...`) only where used.
 """
 
 NAV_STATUS_NAMES = {0: "NONE", 1: "WAITING", 2: "RUNNING", 3: "SUSPENDED",

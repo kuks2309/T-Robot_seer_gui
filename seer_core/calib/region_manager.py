@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
+"""ROI region management for 2D LiDAR calibration (Qt-free).
+
+Ported from lidar_cal2d/region_manager.py: QColor -> (r, g, b) tuple and the
+regions_changed pyqtSignal -> a plain on_changed callback, so this module
+obeys the seer_core no-Qt invariant. Filtering and palette logic unchanged.
+"""
 
 from dataclasses import dataclass, field
-from typing import List
-from PyQt5.QtCore import QObject, pyqtSignal
-from PyQt5.QtGui import QColor
+from typing import Callable, List, Optional, Tuple
+
 import numpy as np
 
 
@@ -14,7 +19,7 @@ class Region:
     y_min: float
     x_max: float
     y_max: float
-    color: QColor = field(default_factory=lambda: QColor(0x4e, 0xc9, 0xb0))
+    color: Tuple[int, int, int] = (0x4e, 0xc9, 0xb0)
     label: str = ""
 
     def contains_point(self, x: float, y: float) -> bool:
@@ -31,27 +36,33 @@ class Region:
         return self.y_max - self.y_min
 
 
-class RegionManager(QObject):
-    """Manager for multiple ROI regions"""
+class RegionManager:
+    """Manager for multiple ROI regions.
 
-    # Signal emitted when regions list changes
-    regions_changed = pyqtSignal()
+    on_changed: optional zero-arg callback invoked after every mutation
+    (add/remove/clear). The GUI wires this to its list refresh; callers that
+    don't care may leave it None.
+    """
 
     # Color palette for regions (8 distinct colors for dark background)
     _color_palette = [
-        QColor(0x4e, 0xc9, 0xb0),  # teal
-        QColor(0xce, 0x91, 0x78),  # salmon
-        QColor(0xdc, 0xdc, 0xaa),  # khaki
-        QColor(0x9c, 0xdc, 0xfe),  # light blue
-        QColor(0xc5, 0x86, 0xc0),  # purple
-        QColor(0x6a, 0x99, 0x55),  # green
-        QColor(0xd7, 0xba, 0x7d),  # gold
-        QColor(0x56, 0x9c, 0xd6),  # blue
+        (0x4e, 0xc9, 0xb0),  # teal
+        (0xce, 0x91, 0x78),  # salmon
+        (0xdc, 0xdc, 0xaa),  # khaki
+        (0x9c, 0xdc, 0xfe),  # light blue
+        (0xc5, 0x86, 0xc0),  # purple
+        (0x6a, 0x99, 0x55),  # green
+        (0xd7, 0xba, 0x7d),  # gold
+        (0x56, 0x9c, 0xd6),  # blue
     ]
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, on_changed: Optional[Callable[[], None]] = None):
         self._regions: List[Region] = []
+        self.on_changed = on_changed
+
+    def _notify(self):
+        if self.on_changed is not None:
+            self.on_changed()
 
     def add_region(self, x1: float, y1: float, x2: float, y2: float) -> int:
         """
@@ -82,7 +93,7 @@ class RegionManager(QObject):
         )
 
         self._regions.append(region)
-        self.regions_changed.emit()
+        self._notify()
 
         return len(self._regions) - 1
 
@@ -90,13 +101,13 @@ class RegionManager(QObject):
         """Remove region by index"""
         if 0 <= index < len(self._regions):
             self._regions.pop(index)
-            self.regions_changed.emit()
+            self._notify()
 
     def clear_all(self):
         """Remove all regions"""
         if self._regions:
             self._regions.clear()
-            self.regions_changed.emit()
+            self._notify()
 
     def get_regions(self) -> List[Region]:
         """Get copy of regions list"""

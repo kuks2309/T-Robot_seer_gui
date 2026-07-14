@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
-"""Calibration tab for T-Robot_seer_gui — embeds the full standalone 2D LiDAR
-calibration UI (lidar_cal2d), fed by the T-Robot_seer_gui worker's laser stream.
+"""Calibration tab for T-Robot_seer_gui — hosts the 2D LiDAR calibration UI
+(seer_gui_calib), fed by the T-Robot_seer_gui worker's laser stream.
 
-The UI (canvas, ROI regions, ICP, symmetry review, save) is the ported
-original from lidar_cal2d/. Instead of the standalone SeerScanBridge (which
-owns its own client), a WorkerScanBridge adapter feeds it from the shared
+Math/orchestration comes from seer_core.calib; the widgets come from
+seer_gui_calib. A WorkerScanBridge adapter feeds the UI from the shared
 RobotWorker's lasers_raw signal (SEER 1009), and routes "apply" to the model.
 """
 
 import math
-import os
-import sys
 
 import numpy as np
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QTabWidget
 
-# make the ported lidar_cal2d modules importable
-_CAL2D = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lidar_cal2d")
-if _CAL2D not in sys.path:
-    sys.path.insert(0, _CAL2D)
-
-from tf_calculator import TFTransform2D, transform_points_2d   # noqa: E402
-from calibration_window import CalibrationUIWindow             # noqa: E402
+from seer_core.calib import TFTransform2D
+from seer_gui_calib.calibration_window import CalibrationUIWindow
 
 
 def _beams_to_points(beams, max_range=40.0):
@@ -44,9 +36,10 @@ def _tf_from_install(ii):
 
 
 class WorkerScanBridge(QObject):
-    """SeerScanBridge-compatible adapter fed by the T-Robot_seer_gui worker instead of
+    """Scan-bridge adapter fed by the T-Robot_seer_gui worker instead of
     owning a client. lasers come from worker.lasers_raw (1009); apply is routed
-    to the MainWindow via apply_requested."""
+    to the MainWindow via apply_requested. This is the duck-typed bridge
+    CalibrationUIWindow expects."""
 
     front_scan_updated = pyqtSignal(object)
     rear_scan_updated = pyqtSignal(object)
@@ -61,10 +54,6 @@ class WorkerScanBridge(QObject):
         self._rear_install = None
         self.scan_topic_front = "1009[0]"       # display only
         self.scan_topic_rear = "1009[1]"
-
-    @staticmethod
-    def transform_points_2d(points, tf):
-        return transform_points_2d(points, tf)
 
     def get_initial_tfs(self):
         if self._front_install is None:

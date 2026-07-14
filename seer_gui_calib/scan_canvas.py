@@ -359,8 +359,8 @@ class ScanCanvas(QWidget):
     def _draw_regions(self, p):
         """Layer 7: ROI rectangles with labels."""
         for idx, region in enumerate(self._regions):
-            # Get region color with alpha for fill
-            color = QColor(region.color)
+            # Get region color with alpha for fill (core Region stores (r,g,b))
+            color = QColor(*region.color)
             fill_color = QColor(color.red(), color.green(), color.blue(), 60)
 
             # Convert corners to screen coords
