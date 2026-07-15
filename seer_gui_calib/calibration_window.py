@@ -15,20 +15,29 @@ import math
 import numpy as np
 
 from PyQt5.QtWidgets import QMainWindow, QFileDialog, QMessageBox
-from PyQt5.QtCore import pyqtSlot, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import pyqtSlot, Qt, QThread, pyqtSignal, QObject
 from PyQt5 import uic
 
-from scan_canvas import ScanCanvas, InteractionMode
-from region_manager import RegionManager
-from seer_scan_bridge import SeerScanBridge
-from calibration_engine import CalibrationEngine
-from icp_algorithm import ICPConfig
-from tf_calculator import (
-    CalibrationOutput, TFTransform2D,
-    compute_symmetry_info, mirror_front_to_rear, apply_symmetric_correction,
-    save_calibration_yaml,
+from seer_core.calib import (
+    CalibrationEngine, CalibrationOutput, ICPConfig, RegionManager,
+    TFTransform2D, apply_symmetric_correction, compute_symmetry_info,
+    mirror_front_to_rear, save_calibration_yaml, transform_points_2d,
 )
+from seer_gui_calib.scan_canvas import ScanCanvas, InteractionMode
 
+
+class _EngineSignals(QObject):
+    """Qt bridge for the Qt-free CalibrationEngine callbacks.
+
+    run_calibration executes in CalibrationWorker's thread, so the engine's
+    plain callbacks fire there; emitting through these signals hands the
+    events to the GUI thread via Qt's queued cross-thread delivery, exactly
+    like the old pyqtSignal-based engine did.
+    """
+    region_result_ready = pyqtSignal(int, object)
+    calibration_complete = pyqtSignal(object)
+    calibration_error = pyqtSignal(str)
+    progress_updated = pyqtSignal(str)
 
 
 class CalibrationWorker(QThread):
@@ -61,16 +70,25 @@ class CalibrationWorker(QThread):
 class CalibrationUIWindow(QMainWindow):
     """Main window for LiDAR calibration UI."""
 
-    def __init__(self, ros_bridge: SeerScanBridge, parent=None):
+    def __init__(self, scan_bridge, parent=None):
+        """scan_bridge: duck-typed scan supplier (calibration_tab.
+        WorkerScanBridge) — front/rear scan signals, get_initial_tfs(),
+        request_apply_rear()."""
         super().__init__(parent)
 
         ui_path = self._get_ui_path()
         uic.loadUi(ui_path, self)
 
-        self._ros_bridge = ros_bridge
+        self._scan_bridge = scan_bridge
 
-        self._region_manager = RegionManager()
-        self._engine = CalibrationEngine()
+        self._region_manager = RegionManager(on_changed=self._update_region_list)
+        self._engine_signals = _EngineSignals(self)
+        self._engine = CalibrationEngine(
+            on_region_result=self._engine_signals.region_result_ready.emit,
+            on_complete=self._engine_signals.calibration_complete.emit,
+            on_error=self._engine_signals.calibration_error.emit,
+            on_progress=self._engine_signals.progress_updated.emit,
+        )
 
         self._setup_canvas()
 
@@ -88,7 +106,7 @@ class CalibrationUIWindow(QMainWindow):
     @staticmethod
     def _get_ui_path():
         here = os.path.dirname(os.path.abspath(__file__))
-        return os.path.join(here, 'ui', 'calibration_main.ui')
+        return os.path.join(here, 'calibration_main.ui')
 
     def _setup_canvas(self):
         self._canvas = ScanCanvas()
@@ -100,22 +118,19 @@ class CalibrationUIWindow(QMainWindow):
         parent_layout.insertWidget(index, self._canvas)
 
     def _connect_signals(self):
-        # ROS bridge → raw scan storage (QueuedConnection for cross-thread safety)
-        self._ros_bridge.front_scan_updated.connect(
+        # scan bridge → raw scan storage (QueuedConnection for cross-thread safety)
+        self._scan_bridge.front_scan_updated.connect(
             self._on_front_scan, Qt.QueuedConnection)
-        self._ros_bridge.rear_scan_updated.connect(
+        self._scan_bridge.rear_scan_updated.connect(
             self._on_rear_scan, Qt.QueuedConnection)
-        self._ros_bridge.connection_status_changed.connect(
+        self._scan_bridge.connection_status_changed.connect(
             self._on_connection_status, Qt.QueuedConnection)
-        self._ros_bridge.scan_info_updated.connect(
+        self._scan_bridge.scan_info_updated.connect(
             self._on_scan_info, Qt.QueuedConnection)
 
         # Canvas signals
         self._canvas.rectangle_completed.connect(self._on_rectangle_completed)
         self._canvas.mouse_world_pos.connect(self._on_mouse_world_pos)
-
-        # Region manager
-        self._region_manager.regions_changed.connect(self._update_region_list)
 
         # UI buttons
         self.btnLoadURDF.clicked.connect(self._on_load_tf)
@@ -143,11 +158,11 @@ class CalibrationUIWindow(QMainWindow):
         self.spinJogRearY.valueChanged.connect(self._on_jog_changed)
         self.spinJogRearYaw.valueChanged.connect(self._on_jog_changed)
 
-        # Calibration engine
-        self._engine.region_result_ready.connect(self._on_region_result)
-        self._engine.calibration_complete.connect(self._on_calibration_complete)
-        self._engine.calibration_error.connect(self._on_calibration_error)
-        self._engine.progress_updated.connect(self._on_progress_update)
+        # Calibration engine (Qt-free core; events arrive via _EngineSignals)
+        self._engine_signals.region_result_ready.connect(self._on_region_result)
+        self._engine_signals.calibration_complete.connect(self._on_calibration_complete)
+        self._engine_signals.calibration_error.connect(self._on_calibration_error)
+        self._engine_signals.progress_updated.connect(self._on_progress_update)
 
     # ── Sensor flip (upside-down mounting) ──
 
@@ -209,12 +224,12 @@ class CalibrationUIWindow(QMainWindow):
     def _update_canvas_points(self):
         """Transform raw scans to merged_lidar frame and send to canvas."""
         if self._raw_front is not None:
-            front_merged = SeerScanBridge.transform_points_2d(
+            front_merged = transform_points_2d(
                 self._raw_front, self._jog_front)
             self._canvas.set_front_points(front_merged)
 
         if self._raw_rear is not None:
-            rear_merged = SeerScanBridge.transform_points_2d(
+            rear_merged = transform_points_2d(
                 self._raw_rear, self._jog_rear)
             self._canvas.set_rear_points(rear_merged)
 
@@ -230,7 +245,7 @@ class CalibrationUIWindow(QMainWindow):
     def _on_front_scan(self, points):
         self._raw_front = points
         if self._raw_front is not None:
-            front_merged = SeerScanBridge.transform_points_2d(
+            front_merged = transform_points_2d(
                 self._raw_front, self._jog_front)
             self._canvas.set_front_points(front_merged)
 
@@ -238,7 +253,7 @@ class CalibrationUIWindow(QMainWindow):
     def _on_rear_scan(self, points):
         self._raw_rear = points
         if self._raw_rear is not None:
-            rear_merged = SeerScanBridge.transform_points_2d(
+            rear_merged = transform_points_2d(
                 self._raw_rear, self._jog_rear)
             self._canvas.set_rear_points(rear_merged)
 
@@ -262,7 +277,7 @@ class CalibrationUIWindow(QMainWindow):
     @pyqtSlot()
     def _on_load_tf(self):
         """Load initial TF from config parameters, populate jog spinboxes."""
-        initial = self._ros_bridge.get_initial_tfs()
+        initial = self._scan_bridge.get_initial_tfs()
         if initial is None:
             self.statusbar.showMessage("Failed to load TF from config parameters", 5000)
             return
@@ -349,8 +364,8 @@ class CalibrationUIWindow(QMainWindow):
     def _on_reconnect(self):
         front_topic = self.editFrontTopic.text().strip()
         rear_topic = self.editRearTopic.text().strip()
-        self._ros_bridge.scan_topic_front = front_topic
-        self._ros_bridge.scan_topic_rear = rear_topic
+        self._scan_bridge.scan_topic_front = front_topic
+        self._scan_bridge.scan_topic_rear = rear_topic
         self.statusbar.showMessage(
             f"Topics updated: {front_topic}, {rear_topic} (restart to reconnect)", 5000)
 
@@ -510,7 +525,7 @@ class CalibrationUIWindow(QMainWindow):
             self.statusbar.showMessage("apply cancelled (nothing uploaded)",
                                        3000)
             return
-        self._ros_bridge.request_apply_rear(x, y, yaw)
+        self._scan_bridge.request_apply_rear(x, y, yaw)
         self.statusbar.showMessage(
             "Uploading rear calibration to the model (4200): "
             "x=%.4f y=%.4f yaw=%.2f\u00b0" % (x, y, yaw), 5000)

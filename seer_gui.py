@@ -18,679 +18,48 @@ signals/queue only.
 """
 
 import math
+import os
 import queue
+import signal
 import sys
 import time
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QPointF, QRectF
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QPointF, QRectF
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF, QFont, QKeySequence
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
-                             QDoubleSpinBox, QHBoxLayout, QInputDialog, QLabel,
-                             QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                             QPlainTextEdit, QPushButton, QSpinBox, QTabBar,
-                             QTabWidget, QVBoxLayout, QWidget, QGridLayout,
-                             QGroupBox, QShortcut)
+                             QDoubleSpinBox, QFileDialog, QHBoxLayout,
+                             QInputDialog, QLabel, QLineEdit, QListWidget,
+                             QMainWindow, QMessageBox, QPlainTextEdit,
+                             QPushButton, QSpinBox, QTabBar, QTabWidget,
+                             QVBoxLayout, QWidget, QGridLayout, QGroupBox,
+                             QShortcut)
 
-import robokit_client as rnc
+from seer_core import client as seer
+import scroll_guard
+
+# 프로젝트 루트 (log/·maps/ 기본 저장 위치 기준)
+_PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 from calibration_tab import CalibrationTab
 
-NAV_STATUS_NAMES = {0: "NONE", 1: "WAITING", 2: "RUNNING", 3: "SUSPENDED",
-                    4: "COMPLETED", 5: "FAILED", 6: "CANCELED"}
 
+# Qt-free logic lives in seer_core so the GUI and the web bridge share ONE
+# copy. Re-exported here (seer_gui.parse_smap, ...) so existing callers and
+# tests keep working unchanged.
+from seer_core import (                     # noqa: F401
+    NAV_STATUS_NAMES,
+    parse_smap, smap_metadata, _smap_station, smap_station_names,
+    smap_next_name, smap_add_station, smap_move_station,
+    smap_delete_station, smap_set_station_dir, smap_set_station_class,
+    smap_set_station_text, smap_station_props, smap_set_station_prop,
+    smap_rename_station, smap_has_edge, smap_edge, smap_edge_pairs,
+    smap_edge_length, smap_edge_props, smap_edge_prop,
+    smap_remove_edge_prop, smap_add_edge_prop, smap_set_edge_prop,
+    smap_toggle_edge,
+    lidar_config_from_lasers, chassis_geometry, lidar_from_model,
+    wheels_from_model, _set_model_param, chassis_from_model,
+    laser_world_points, preview_route,
+)
 
-def parse_smap(m):
-    """Extract (points, curves, stations, graph) from a downloaded map JSON.
-
-    Field names verified against a real robot map (260709_test.smap,
-    header version 1.0.6): normalPosList / advancedPointList /
-    advancedCurveList. NOTE: the serializer omits zero-valued fields —
-    e.g. a station at the origin has "pos": {} and "dir" sits next to
-    "pos", not inside it — so every coordinate defaults to 0.0.
-
-    `graph` is {src: [dst, ...]} from the edges' instanceName, used ONLY to
-    preview (highlight) the route the robot will take; the robot still does
-    its own path planning when it receives the single 3051 target.
-    """
-    points = [(p.get("x", 0.0), p.get("y", 0.0))
-              for p in m.get("normalPosList", [])
-              if isinstance(p, dict) and ("x" in p or "y" in p)]
-
-    stations = []
-    for ap in m.get("advancedPointList", []):
-        if not isinstance(ap, dict):
-            continue
-        pos = ap.get("pos") if isinstance(ap.get("pos"), dict) else ap
-        name = ap.get("instanceName") or ap.get("name")
-        if name:
-            stations.append({"id": name, "type": ap.get("className", ""),
-                             "x": pos.get("x", 0.0), "y": pos.get("y", 0.0),
-                             "r": ap.get("dir", pos.get("dir", 0.0))})
-
-    curves, graph = [], {}
-    for c in m.get("advancedCurveList", []):
-        if not isinstance(c, dict):
-            continue
-        try:
-            sp = c["startPos"].get("pos", {})
-            ep = c["endPos"].get("pos", {})
-        except (KeyError, TypeError, AttributeError):
-            continue
-        curves.append((sp.get("x", 0.0), sp.get("y", 0.0),
-                       ep.get("x", 0.0), ep.get("y", 0.0)))
-        src = (c.get("startPos") or {}).get("instanceName")
-        dst = (c.get("endPos") or {}).get("instanceName")
-        if src and dst:
-            graph.setdefault(src, []).append(dst)
-    return points, curves, stations, graph
-
-
-def smap_metadata(smap):
-    """Read-only map metadata (name, version, bounds, counts) from a smap."""
-    h = smap.get("header") or {}
-    name = h.get("mapName") or smap.get("mapDirectory") or ""
-    version = h.get("version", "")
-    resolution = h.get("resolution", "")
-    pts = [(p.get("x", 0.0), p.get("y", 0.0))
-           for p in smap.get("normalPosList", []) or []
-           if isinstance(p, dict) and ("x" in p or "y" in p)]
-    mn = h.get("minPos") if isinstance(h.get("minPos"), dict) else None
-    mx = h.get("maxPos") if isinstance(h.get("maxPos"), dict) else None
-    if mn and mx:
-        min_x, min_y = mn.get("x", 0.0), mn.get("y", 0.0)
-        max_x, max_y = mx.get("x", 0.0), mx.get("y", 0.0)
-    elif pts:
-        xs = [x for x, _ in pts]
-        ys = [y for _, y in pts]
-        min_x, min_y, max_x, max_y = min(xs), min(ys), max(xs), max(ys)
-    else:
-        min_x = min_y = max_x = max_y = 0.0
-    width = max_x - min_x
-    height = max_y - min_y
-    return {"name": name, "version": version, "resolution": resolution,
-            "min_x": min_x, "min_y": min_y, "max_x": max_x, "max_y": max_y,
-            "width": width, "height": height, "area": width * height,
-            "spots": len(smap.get("normalPosList", []) or []),
-            "locations": len(smap.get("advancedPointList", []) or []),
-            "paths": len(smap.get("advancedCurveList", []) or [])}
-
-
-def _smap_station(smap, name):
-    """The advancedPointList entry with instanceName == name, or None."""
-    for ap in smap.get("advancedPointList", []) or []:
-        if isinstance(ap, dict) and (ap.get("instanceName") or
-                                     ap.get("name")) == name:
-            return ap
-    return None
-
-
-def smap_station_names(smap):
-    return [ap.get("instanceName") or ap.get("name")
-            for ap in smap.get("advancedPointList", []) or []
-            if isinstance(ap, dict) and (ap.get("instanceName") or
-                                         ap.get("name"))]
-
-
-def smap_next_name(smap, prefix="LM"):
-    """First free 'LM<n>' name not already used."""
-    used = set(smap_station_names(smap))
-    n = 1
-    while "%s%d" % (prefix, n) in used:
-        n += 1
-    return "%s%d" % (prefix, n)
-
-
-def smap_add_station(smap, name, x, y, class_name="LandMark"):
-    """Add a station (node) to the smap in place. Returns the new entry."""
-    smap.setdefault("advancedPointList", [])
-    ap = {"className": class_name, "instanceName": name,
-          "pos": {"x": x, "y": y}}
-    smap["advancedPointList"].append(ap)
-    return ap
-
-
-def smap_move_station(smap, name, x, y):
-    """Move a station and drag any connected edge endpoints with it."""
-    ap = _smap_station(smap, name)
-    if ap is None:
-        return False
-    ap["pos"] = {"x": x, "y": y}
-    for c in smap.get("advancedCurveList", []) or []:
-        for end in ("startPos", "endPos"):
-            e = c.get(end) or {}
-            if e.get("instanceName") == name:
-                e["pos"] = {"x": x, "y": y}
-    return True
-
-
-def smap_delete_station(smap, name):
-    """Remove a station and every edge that references it."""
-    aps = smap.get("advancedPointList", []) or []
-    smap["advancedPointList"] = [
-        ap for ap in aps
-        if (ap.get("instanceName") or ap.get("name")) != name]
-    smap["advancedCurveList"] = [
-        c for c in smap.get("advancedCurveList", []) or []
-        if (c.get("startPos") or {}).get("instanceName") != name
-        and (c.get("endPos") or {}).get("instanceName") != name]
-    return True
-
-
-def smap_set_station_dir(smap, name, dir_rad):
-    """Set a station's heading angle (dir, radians) in place."""
-    ap = _smap_station(smap, name)
-    if ap is None:
-        return False
-    ap["dir"] = dir_rad
-    return True
-
-
-def smap_set_station_class(smap, name, class_name):
-    """Set a station's type (className) in place."""
-    ap = _smap_station(smap, name)
-    if ap is None:
-        return False
-    ap["className"] = class_name
-    return True
-
-
-def smap_set_station_text(smap, name, field, text):
-    """Set a free-text field (e.g. label / desc) on a station in place."""
-    ap = _smap_station(smap, name)
-    if ap is None:
-        return False
-    ap[field] = text
-    return True
-
-
-def smap_station_props(smap, name):
-    """List a station's boolean attributes as (key, value) (spin, pgv*, ...)."""
-    ap = _smap_station(smap, name)
-    out = []
-    if ap:
-        for p in ap.get("property", []) or []:
-            if isinstance(p, dict) and p.get("type") == "bool":
-                out.append((p.get("key"), bool(p.get("boolValue"))))
-    return out
-
-
-def smap_set_station_prop(smap, name, key, value):
-    """Toggle a boolean attribute of a station in place (spin, pgv*, ...)."""
-    import base64
-    ap = _smap_station(smap, name)
-    if ap is None:
-        return False
-    for p in ap.get("property", []) or []:
-        if isinstance(p, dict) and p.get("key") == key:
-            p["type"] = "bool"
-            p["boolValue"] = bool(value)
-            p["value"] = base64.b64encode(
-                b"true" if value else b"false").decode("ascii")
-            return True
-    return False
-
-
-def smap_rename_station(smap, old, new):
-    """Rename a station and update every edge that references it."""
-    if old == new or not new:
-        return False
-    if _smap_station(smap, new) is not None:
-        return False                        # name already taken
-    ap = _smap_station(smap, old)
-    if ap is None:
-        return False
-    ap["instanceName"] = new
-    for c in smap.get("advancedCurveList", []) or []:
-        for end in ("startPos", "endPos"):
-            e = c.get(end) or {}
-            if e.get("instanceName") == old:
-                e["instanceName"] = new
-    return True
-
-
-def smap_has_edge(smap, a, b):
-    for c in smap.get("advancedCurveList", []) or []:
-        if ((c.get("startPos") or {}).get("instanceName") == a
-                and (c.get("endPos") or {}).get("instanceName") == b):
-            return True
-    return False
-
-
-def smap_edge(smap, a, b):
-    """The a->b curve dict, or None."""
-    for c in smap.get("advancedCurveList", []) or []:
-        if ((c.get("startPos") or {}).get("instanceName") == a
-                and (c.get("endPos") or {}).get("instanceName") == b):
-            return c
-    return None
-
-
-def smap_edge_pairs(smap):
-    """Unique undirected (a, b) pairs present as edges (a<b lexical)."""
-    seen = set()
-    for c in smap.get("advancedCurveList", []) or []:
-        a = (c.get("startPos") or {}).get("instanceName")
-        b = (c.get("endPos") or {}).get("instanceName")
-        if a and b:
-            seen.add((a, b) if a <= b else (b, a))
-    return sorted(seen)
-
-
-def smap_edge_length(smap, a, b):
-    pa, pb = _smap_station(smap, a), _smap_station(smap, b)
-    if pa is None or pb is None:
-        return 0.0
-    ax, ay = pa.get("pos", {}).get("x", 0.0), pa.get("pos", {}).get("y", 0.0)
-    bx, by = pb.get("pos", {}).get("x", 0.0), pb.get("pos", {}).get("y", 0.0)
-    return math.hypot(bx - ax, by - ay)
-
-
-def smap_edge_props(smap, a, b):
-    """List a curve's editable properties as (key, type, value)."""
-    c = smap_edge(smap, a, b)
-    out = []
-    if c:
-        for p in c.get("property", []) or []:
-            if not isinstance(p, dict):
-                continue
-            t = p.get("type")
-            if t in ("int", "int32", "uint"):
-                out.append((p.get("key"), "int", p.get("int32Value",
-                            p.get("intValue", 0))))
-            elif t in ("double", "float"):
-                out.append((p.get("key"), "double",
-                            p.get("doubleValue", 0.0)))
-            elif t == "bool":
-                out.append((p.get("key"), "bool", bool(p.get("boolValue"))))
-    return out
-
-
-def smap_edge_prop(smap, a, b, key):
-    """(type, value) of one curve property, or None if the property is absent
-    (i.e. the robot uses its default for that attribute)."""
-    c = smap_edge(smap, a, b)
-    if c:
-        for p in c.get("property", []) or []:
-            if not (isinstance(p, dict) and p.get("key") == key):
-                continue
-            t = p.get("type")
-            if t in ("int", "int32", "uint"):
-                return ("int", p.get("int32Value", p.get("intValue", 0)))
-            if t in ("double", "float"):
-                return ("double", p.get("doubleValue", 0.0))
-            if t == "bool":
-                return ("bool", bool(p.get("boolValue")))
-    return None
-
-
-def smap_remove_edge_prop(smap, a, b, key):
-    """Remove a curve property (use the robot's default for it)."""
-    c = smap_edge(smap, a, b)
-    if c is None:
-        return False
-    c["property"] = [p for p in (c.get("property", []) or [])
-                     if not (isinstance(p, dict) and p.get("key") == key)]
-    return True
-
-
-def smap_add_edge_prop(smap, a, b, key, typ, value):
-    """Add a curve property (so its value is used). No-op if already present."""
-    c = smap_edge(smap, a, b)
-    if c is None:
-        return False
-    c.setdefault("property", [])
-    if any(isinstance(p, dict) and p.get("key") == key for p in c["property"]):
-        return smap_set_edge_prop(smap, a, b, key, value)
-    c["property"].append({"key": key, "type": typ})
-    return smap_set_edge_prop(smap, a, b, key, value)
-
-
-def smap_set_edge_prop(smap, a, b, key, value):
-    """Set a curve property (int/double/bool) in place, keeping value b64."""
-    import base64
-    c = smap_edge(smap, a, b)
-    if c is None:
-        return False
-    for p in c.get("property", []) or []:
-        if isinstance(p, dict) and p.get("key") == key:
-            t = p.get("type")
-            if t in ("int", "int32", "uint"):
-                iv = int(float(value))
-                p["int32Value"] = iv
-                p["value"] = base64.b64encode(
-                    str(iv).encode()).decode("ascii")
-            elif t in ("double", "float"):
-                dv = float(value)
-                p["doubleValue"] = dv
-                p["value"] = base64.b64encode(
-                    ("%g" % dv).encode()).decode("ascii")
-            elif t == "bool":
-                bv = bool(value)
-                p["boolValue"] = bv
-                p["value"] = base64.b64encode(
-                    b"true" if bv else b"false").decode("ascii")
-            return True
-    return False
-
-
-def smap_toggle_edge(smap, a, b):
-    """Toggle a bidirectional path between two stations. Returns True if the
-    edge now exists (was added), False if it was removed."""
-    if a == b:
-        return False
-    smap.setdefault("advancedCurveList", [])
-    if smap_has_edge(smap, a, b) or smap_has_edge(smap, b, a):
-        smap["advancedCurveList"] = [
-            c for c in smap["advancedCurveList"]
-            if not (((c.get("startPos") or {}).get("instanceName"),
-                     (c.get("endPos") or {}).get("instanceName"))
-                    in ((a, b), (b, a)))]
-        return False
-    pa, pb = _smap_station(smap, a), _smap_station(smap, b)
-    if pa is None or pb is None:
-        return False
-    xa, ya = pa.get("pos", {}).get("x", 0.0), pa.get("pos", {}).get("y", 0.0)
-    xb, yb = pb.get("pos", {}).get("x", 0.0), pb.get("pos", {}).get("y", 0.0)
-    import base64
-
-    def _default_props():
-        z = base64.b64encode(b"0").decode("ascii")
-        return [{"key": "direction", "type": "int", "int32Value": 0,
-                 "value": z},
-                {"key": "movestyle", "type": "int", "int32Value": 0,
-                 "value": z},
-                {"key": "maxspeed", "type": "double", "doubleValue": 0.0,
-                 "value": z}]
-
-    for (s, sp), (e, ep) in (((a, (xa, ya)), (b, (xb, yb))),
-                             ((b, (xb, yb)), (a, (xa, ya)))):
-        smap["advancedCurveList"].append({
-            "className": "StraightPath", "instanceName": "%s-%s" % (s, e),
-            "startPos": {"instanceName": s, "pos": {"x": sp[0], "y": sp[1]}},
-            "endPos": {"instanceName": e, "pos": {"x": ep[0], "y": ep[1]}},
-            "property": _default_props()})
-    return True
-
-
-def lidar_config_from_lasers(lasers):
-    """Per-lidar mounting/config from a 1009 response: id, x, y, z, yaw, step."""
-    out = []
-    for i, la in enumerate(lasers or []):
-        inst = la.get("install_info", {}) or {}
-        dev = la.get("device_info", {}) or {}
-        out.append({
-            "id": dev.get("id", i),
-            "name": dev.get("device_name", ""),
-            "x": inst.get("x"), "y": inst.get("y"), "z": inst.get("z"),
-            "yaw": inst.get("yaw"),
-            "step": dev.get("pub_step", dev.get("real_step")),
-        })
-    return out
-
-
-def chassis_geometry(model):
-    """Robot footprint + rotation radius from a 1500 model file.
-
-    Verified against a real Foil_A082 model: the 'chassis' deviceType holds
-    double params width (left-right), head (centre->front), tail
-    (centre->back), height, radius, deep inside nested param arrays. Returns
-    {"width","head","tail","height","radius","rot_radius"} in metres; the
-    rotation radius (in-place turning sweep) is derived from the footprint.
-    """
-    want = ("width", "head", "tail", "height", "radius")
-    found = {}
-
-    def walk(o):
-        if isinstance(o, dict):
-            if (o.get("key") in want and o.get("type") == "double"
-                    and "doubleValue" in o and o["key"] not in found):
-                found[o["key"]] = o["doubleValue"]
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for it in o:
-                walk(it)
-
-    for dt in model.get("deviceTypes", []) or []:
-        if isinstance(dt, dict) and dt.get("name") == "chassis":
-            walk(dt)
-            break
-    if "head" in found or "tail" in found or "width" in found:
-        halfw = (found.get("width", 0.0) or 0.0) / 2.0
-        reach = max(found.get("head", 0.0) or 0.0, found.get("tail", 0.0) or 0.0)
-        found["rot_radius"] = math.hypot(reach, halfw)
-    return found
-
-
-def lidar_from_model(model):
-    """Per-lidar full config from a 1500 model file's 'laser' deviceType.
-
-    Verified against Foil_A082: each laser device carries x, y, z, yaw, step,
-    minAngle, maxAngle, upside, useForLocalization plus string params
-    (ip/port/brand). Returns a list of flat dicts.
-    """
-    import base64
-
-    def flat(dev):
-        out = {"name": dev.get("name", "")}
-        try:
-            out["name_txt"] = base64.b64decode(dev.get("desc", "")).decode(
-                "utf-8", "ignore")
-        except Exception:
-            pass
-
-        def walk(o):
-            if isinstance(o, dict):
-                k, t = o.get("key"), o.get("type")
-                if k and t in ("double", "int", "float", "uint"):
-                    out.setdefault(k, o.get("doubleValue", o.get("intValue",
-                                   o.get("floatValue", o.get("uintValue")))))
-                elif k and t == "bool":
-                    out.setdefault(k, o.get("boolValue"))
-                elif k and t == "string":
-                    out.setdefault(k, o.get("stringValue"))
-                for v in o.values():
-                    walk(v)
-            elif isinstance(o, list):
-                for it in o:
-                    walk(it)
-        walk(dev.get("deviceParams", []))
-        return out
-
-    for dt in model.get("deviceTypes", []) or []:
-        if isinstance(dt, dict) and dt.get("name") == "laser":
-            return [flat(d) for d in dt.get("devices", []) or []
-                    if isinstance(d, dict)]
-    return []
-
-
-def wheels_from_model(model):
-    """Wheel positions from a 1500 model file's 'motor' deviceType.
-
-    Verified against Foil_A082: drive/steer motors (FrontWalk, RearWalk,
-    FrontSteer, RearSteer, ...) carry x, y, yaw inside their 'basic' array
-    param. Returns flat dicts {name, dev_idx, x, y, yaw}; dev_idx is the index
-    within the motor devices list so edits can be written back via
-    _set_model_param(model, "motor", dev_idx, ...).
-    """
-    WHEELISH = ("walk", "steer", "wheel", "drive")
-    out = []
-    for dt in model.get("deviceTypes", []) or []:
-        if not (isinstance(dt, dict) and dt.get("name") == "motor"):
-            continue
-        for i, dev in enumerate(dt.get("devices", []) or []):
-            if not isinstance(dev, dict):
-                continue
-            name = dev.get("name", "")
-            if not any(t in name.lower() for t in WHEELISH):
-                continue
-            vals = {}
-
-            def walk(o):
-                if isinstance(o, dict):
-                    if o.get("key") in ("x", "y", "yaw") and "doubleValue" in o:
-                        vals.setdefault(o["key"], o["doubleValue"])
-                    for v in o.values():
-                        walk(v)
-                elif isinstance(o, list):
-                    for it in o:
-                        walk(it)
-
-            walk(dev.get("deviceParams", []))
-            if "x" in vals or "y" in vals:
-                out.append({"name": name, "dev_idx": i,
-                            "x": vals.get("x"), "y": vals.get("y"),
-                            "yaw": vals.get("yaw", 0.0)})
-        break
-    return out
-
-
-def _set_model_param(model, dtype_name, dev_idx, key, text):
-    """Write a typed value into a model's nested param (in place).
-
-    Finds the deviceType named `dtype_name`, its device #dev_idx, and the
-    first param with matching `key`, then sets the typed value from `text`.
-    Returns True on success. Used so property-panel edits reach the uploaded
-    model.
-    """
-    VAL = {"double": "doubleValue", "float": "floatValue", "int": "intValue",
-           "uint": "uintValue", "bool": "boolValue", "string": "stringValue"}
-    done = [False]
-
-    def apply(node):
-        t = node.get("type")
-        vkey = VAL.get(t)
-        if not vkey:
-            return
-        try:
-            if t in ("double", "float"):
-                node[vkey] = float(text)
-            elif t in ("int", "uint"):
-                node[vkey] = int(float(text))
-            elif t == "bool":
-                node[vkey] = str(text).strip().lower() in ("1", "true", "yes")
-            else:
-                node[vkey] = str(text)
-            done[0] = True
-        except ValueError:
-            pass
-
-    def walk(o):
-        if done[0]:
-            return
-        if isinstance(o, dict):
-            if o.get("key") == key and o.get("type") in VAL:
-                apply(o)
-                return
-            for v in o.values():
-                walk(v)
-        elif isinstance(o, list):
-            for it in o:
-                walk(it)
-
-    for dt in model.get("deviceTypes", []) or []:
-        if isinstance(dt, dict) and dt.get("name") == dtype_name:
-            devs = dt.get("devices", []) or []
-            if dev_idx < len(devs):
-                walk(devs[dev_idx].get("deviceParams", []))
-            break
-    return done[0]
-
-
-def chassis_from_model(model):
-    """Best-effort chassis size / turning radius from a 1500 model file.
-
-    The model schema is robot-specific, so this searches recursively for the
-    first numeric field whose key matches known names; missing values stay
-    absent. Refine the key lists once a real model file's fields are known.
-    """
-    want = {
-        "width": ("width",),
-        "length": ("length",),
-        "height": ("height",),
-        "turn_radius": ("minturnradius", "turnradius", "minturningradius",
-                        "turningradius", "min_turn_radius", "turn_radius",
-                        "minradius", "min_turning_radius"),
-    }
-    found = {}
-
-    def walk(o):
-        if isinstance(o, dict):
-            for k, v in o.items():
-                kl = str(k).lower()
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    for cat, keys in want.items():
-                        if cat not in found and kl in keys:
-                            found[cat] = v
-                else:
-                    walk(v)
-        elif isinstance(o, list):
-            for it in o:
-                walk(it)
-
-    walk(model)
-    return found
-
-
-def laser_world_points(pose, lasers):
-    """Transform laser beams (1009) into world (x, y) points for drawing.
-
-    pose = (robot_x, robot_y, robot_angle) in world coords (from 1004).
-    Each laser's beams carry angle (degrees) and dist (m) in the laser frame;
-    install_info gives the laser's mount offset (x, y, yaw) on the robot.
-    Beams with no return (dist <= 0 or at/over the sensor's max_range) are
-    skipped so "empty" rays don't paint radial streaks across the map.
-    """
-    rx, ry, ra = pose
-    ca, sa = math.cos(ra), math.sin(ra)
-    pts = []
-    for i, laser in enumerate(lasers or []):
-        inst = laser.get("install_info", {}) or {}
-        ix, iy = inst.get("x", 0.0), inst.get("y", 0.0)
-        # install yaw is in DEGREES on the robot (e.g. -45.57), same as the
-        # beam angle; convert both to radians together
-        iyaw = math.radians(inst.get("yaw", 0.0))
-        # an upside-down laser mirrors the scan (angle direction flips)
-        sign = -1.0 if inst.get("upside") else 1.0
-        maxr = (laser.get("device_info", {}) or {}).get("max_range")
-        for b in laser.get("beams", []) or []:
-            if not b.get("valid", True):
-                continue
-            d, a = b.get("dist"), b.get("angle")
-            if d is None or a is None or d <= 0.0:
-                continue
-            if maxr and d >= maxr * 0.999:          # no return on this ray
-                continue
-            ang = sign * math.radians(a) + iyaw     # laser-frame bearing
-            lx = ix + d * math.cos(ang)             # point in robot frame
-            ly = iy + d * math.sin(ang)
-            pts.append((rx + lx * ca - ly * sa,     # robot -> world
-                        ry + lx * sa + ly * ca, i))  # + which laser (colour)
-    return pts
-
-
-def preview_route(graph, start, goal):
-    """BFS (Breadth-First Search) shortest hop path start->goal (inclusive).
-
-    Display-only preview of the robot's likely route; returns [] if either
-    endpoint is unknown or the goal is unreachable in the edge graph.
-    """
-    if not start or not goal or start == goal:
-        return []
-    from collections import deque
-    prev = {start: None}
-    q = deque([start])
-    while q:
-        node = q.popleft()
-        for nxt in graph.get(node, []):
-            if nxt not in prev:
-                prev[nxt] = node
-                if nxt == goal:
-                    path = [goal]
-                    while prev[path[-1]] is not None:
-                        path.append(prev[path[-1]])
-                    return path[::-1]
-                q.append(nxt)
-    return []
 
 
 class RobotWorker(QThread):
@@ -715,7 +84,33 @@ class RobotWorker(QThread):
     map_scanned = pyqtSignal(dict)                # built map after end SLAM
     confidence = pyqtSignal(float)                # localization confidence (1004)
     lasers_raw = pyqtSignal(list)                 # raw 1009 lasers for calib
+    map_verified = pyqtSignal(dict)               # Verify Map result (1302/4011)
     error = pyqtSignal(str)
+
+    # Commands that drive or reconfigure the robot. The robot only enforces its
+    # control lock when SOMEONE holds it (an unlocked robot lets anyone drive),
+    # so this is OUR policy: we refuse to command a robot we have not seized.
+    # Gated here in the worker -- not just on the buttons -- because keyboard
+    # jog and map clicks would otherwise slip past a disabled button.
+    #
+    # "estop" is deliberately NOT in this set: STOPPING is always the safe
+    # direction, and a big red EMERGENCY STOP that silently does nothing is
+    # worse than no button at all. Accidental stops are handled by a confirm
+    # dialog in the UI, not by disabling the stop. RELEASING the e-stop (making
+    # the robot movable again) IS gated -- see _estop_needs_control().
+    #
+    # NOT gated: seize/release/reconnect/refresh and the read-only fetches
+    # (pull_map, download_model, status polls).
+    NEEDS_CONTROL = frozenset((
+        "goto", "free_goto", "goto_list", "cancel", "pause", "resume",
+        "reloc", "apply_model", "apply_calib_rear", "push_map",
+        "start_mapping", "stop_mapping",
+    ))
+
+    @staticmethod
+    def _estop_needs_control(engage):
+        """Stopping is free; un-stopping (letting it move again) needs control."""
+        return not engage
 
     def __init__(self, ip, ports=None, poll=0.2, nick_name="jsy-ui"):
         super().__init__()
@@ -723,6 +118,7 @@ class RobotWorker(QThread):
         self._ports = ports
         self._poll = poll
         self._nick = nick_name
+        self._has_control = False    # do we hold the robot's control lock?
         self._cmds = queue.Queue()
         self._stop = False
         self._show_laser = False
@@ -747,8 +143,11 @@ class RobotWorker(QThread):
         self._jog = (float(vx), float(vy), float(w))
 
     def stop_jog(self):
-        """Request an open-loop stop (2000 sent once, then idle)."""
-        self._jog = "stop"
+        """Request an open-loop stop (2000 sent once, then idle). Only acts
+        when a jog is actually running, so focus-out / tab-switch / mode-off
+        while idle don't spam redundant 2000 stops into the log."""
+        if isinstance(self._jog, tuple):
+            self._jog = "stop"
 
     def request_goto(self, target, speed=None, wspeed=None):
         self._cmds.put(("goto", (target, speed, wspeed)))
@@ -794,6 +193,10 @@ class RobotWorker(QThread):
     def request_pull_map(self, path):
         self._cmds.put(("pull_map", path))
 
+    def request_verify_map(self, info):
+        """GUI 에 떠 있는 맵(raw dict/이름/로컬 경로)과 로봇 맵의 일치 검사."""
+        self._cmds.put(("verify_map", info))
+
     def request_push_map(self, smap):
         self._cmds.put(("push_map", smap))
 
@@ -815,6 +218,11 @@ class RobotWorker(QThread):
         # jump the queue so an emergency stop is sent before anything else
         with self._cmds.mutex:
             self._cmds.queue.clear()
+        if on:
+            # an estop must also kill a held jog, or the loop would keep
+            # re-sending 2010 right after the 6004 and the robot would only
+            # stop because the firmware rejects it (same as the drop path)
+            self._jog = None
         self._cmds.put(("estop", bool(on)))
 
     def stop(self):
@@ -830,9 +238,13 @@ class RobotWorker(QThread):
             self.battery.emit(client.battery())
             self.reloc.emit(client.reloc_status() or 0)
             self.estop.emit(client.estop_status())
-            self.control.emit(client.control_owner())
+            owner = client.control_owner()
+            # authoritative: the robot says who holds the lock (1060)
+            self._has_control = (bool(owner.get("locked"))
+                                 and owner.get("nick_name") == self._nick)
+            self.control.emit(owner)
             self.robot_info.emit(client.robot_info())
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("status refresh failed: %s" % exc)
 
     def _fetch_model(self, client):
@@ -850,12 +262,12 @@ class RobotWorker(QThread):
             self._log("model downloaded (1500): width=%s head=%s rot_radius=%.2f"
                       % (geom.get("width"), geom.get("head"),
                          geom.get("rot_radius", 0.0)))
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("model file (1500) failed: %s" % exc)
         try:
             cfg = lidar_config_from_lasers(client.laser().get("lasers"))
             self.lidar_config.emit(cfg)
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("lidar config (1009) failed: %s" % exc)
 
     def _load_map(self, client):
@@ -865,9 +277,12 @@ class RobotWorker(QThread):
         try:
             raw = client.download_map(name)
             points, curves, map_stations, graph = parse_smap(raw)
-        except (rnc.RobokitError, ValueError) as exc:
+        except (seer.RobokitError, ValueError) as exc:
             self.error.emit("map download failed (drawing stations only): %s" % exc)
-        stations = client.stations() or map_stations  # 1301 is authoritative
+        # 화면은 받아온 맵 그대로 그린다 — LandMark 등 1301(스테이션 목록)에
+        # 안 나오는 advanced point 도 표시해 '끝점 없는 경로'가 생기지 않게.
+        # 1301 은 맵 다운로드가 실패했을 때의 폴백으로만 쓴다.
+        stations = map_stations or client.stations()
         self.map_loaded.emit({"name": name, "points": points, "curves": curves,
                               "stations": stations, "graph": graph,
                               "raw": raw})   # full smap for the node/path editor
@@ -899,14 +314,14 @@ class RobotWorker(QThread):
             if s.get("duration"):
                 leg["duration"] = int(s["duration"])
             segs.append(leg)
-        self._cmd(client, "task chain", "nav", rnc.API_GOTARGETLIST,
+        self._cmd(client, "task chain", "nav", seer.API_GOTARGETLIST,
                   {"move_task_list": segs})
         return seq
 
     def run(self):
         seq = 0
         try:
-            client = rnc.RobokitClient(self._ip, ports=self._ports)
+            client = seer.RobokitClient(self._ip, ports=self._ports)
             self._log("connected to %s" % self._ip)
             try:
                 info = client.robot_info()
@@ -914,13 +329,13 @@ class RobotWorker(QThread):
                 self._log("robot: model=%s name=%s version=%s"
                           % (info.get("model"), info.get("vehicle_id"),
                              info.get("version")))
-            except (rnc.RobokitError, OSError) as exc:
+            except (seer.RobokitError, OSError) as exc:
                 self._log("robot info (1000) failed: %s" % exc)
             self._fetch_model(client)
             self._load_map(client)
             self._log("map loaded")
             self.connected.emit(True)
-        except (rnc.RobokitError, OSError) as exc:
+        except (seer.RobokitError, OSError) as exc:
             self._log("CONNECTION FAILED: %s" % exc)
             self.error.emit("connection failed: %s" % exc)
             self.connected.emit(False)
@@ -950,9 +365,9 @@ class RobotWorker(QThread):
                                           % (i, la.get("install_info"),
                                              la.get("device_info")))
                         self.laser.emit(laser_world_points(pose, lasers))
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("laser query failed: %s" % exc)
-                st = client.call("status", rnc.API_NAV_STATUS)
+                st = client.call("status", seer.API_NAV_STATUS)
                 ts = st.get("task_status", 0)
                 self.nav_status.emit(ts, st.get("target_id", "") or "")
                 # the robot's actual planned path (valid during path nav)
@@ -961,10 +376,10 @@ class RobotWorker(QThread):
                 tgt = st.get("target_id") or ""
                 if tgt and tgt not in path:
                     path = path + [tgt]
-                self.nav_path.emit(path if ts == rnc.TASK_RUNNING else [])
+                self.nav_path.emit(path if ts == seer.TASK_RUNNING else [])
                 if ts != last_status:   # log only transitions, not every poll
                     self._log("nav status = %s" % NAV_STATUS_NAMES.get(ts, ts))
-                    if ts == rnc.TASK_COMPLETED and self._loop_segs:
+                    if ts == seer.TASK_COMPLETED and self._loop_segs:
                         if self._loop_remaining > 0:
                             self._loop_remaining -= 1
                         if self._loop_remaining == 0:
@@ -975,7 +390,7 @@ class RobotWorker(QThread):
                                     else "%d left" % self._loop_remaining)
                             self._log("loop: restarting chain (%s)" % left)
                             seq = self._send_chain(client, self._loop_segs, seq)
-                    if ts in (rnc.TASK_FAILED, rnc.TASK_CANCELED):
+                    if ts in (seer.TASK_FAILED, seer.TASK_CANCELED):
                         if self._loop_segs:
                             self._loop_segs = None
                             self._loop_remaining = 0
@@ -993,7 +408,7 @@ class RobotWorker(QThread):
                                 or al.get("errors")
                             if alarms:
                                 self._log("  alarms(1050): %s" % alarms)
-                        except (rnc.RobokitError, OSError):
+                        except (seer.RobokitError, OSError):
                             pass
                     last_status = ts
                 # log localization state changes (helps diagnose bad relocation)
@@ -1007,12 +422,12 @@ class RobotWorker(QThread):
                 if self._mapping and tick % 5 == 0:   # ~1 s while scanning
                     try:
                         self.slam.emit(client.slam_status().get("slam_status", 0))
-                    except (rnc.RobokitError, OSError):
+                    except (seer.RobokitError, OSError):
                         pass
                 if self._calib and tick % 3 == 0:      # raw lasers for calib
                     try:
                         self.lasers_raw.emit(client.laser().get("lasers") or [])
-                    except (rnc.RobokitError, OSError):
+                    except (seer.RobokitError, OSError):
                         pass
                 # open-loop jog: re-send the held velocity each cycle so the
                 # robot's duration-bounded motion keeps going; releasing the
@@ -1023,18 +438,36 @@ class RobotWorker(QThread):
                     try:
                         client.stop_motion()
                         self._log("jog stop (2000)")
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("jog stop failed: %s" % exc)
+                elif isinstance(self._jog, tuple) and not self._has_control:
+                    # jog is motion: never command a robot we have not seized
+                    self._jog = None
+                    self._log("jog blocked: no control — press Seize Control first")
+                    self.error.emit("no control — press Seize Control first")
                 elif isinstance(self._jog, tuple):
                     vx, vy, w = self._jog
                     try:
                         client.open_loop(vx, vy, w, duration=400)
-                    except (rnc.RobokitError, OSError) as exc:
+                    except (seer.RobokitError, OSError) as exc:
                         self._log("jog failed: %s" % exc)
                         self._jog = None
                 try:
                     cmd, arg = self._cmds.get(timeout=self._poll)
                 except queue.Empty:
+                    tick += 1
+                    continue
+                # control gate: we do not command a robot we have not seized.
+                # Engaging the e-stop is exempt (stopping is always safe);
+                # releasing it is not (that makes the robot movable again).
+                gated = (cmd in self.NEEDS_CONTROL
+                         or (cmd == "estop" and self._estop_needs_control(arg)))
+                if gated and not self._has_control:
+                    self._log("%s blocked: no control — press Seize Control first"
+                              % cmd)
+                    self.error.emit(
+                        "no control — press Seize Control first (%s not sent)"
+                        % cmd)
                     tick += 1
                     continue
                 if cmd == "goto":
@@ -1046,7 +479,7 @@ class RobotWorker(QThread):
                         req["max_speed"] = float(speed)
                     if wspeed:
                         req["max_wspeed"] = float(wspeed)
-                    self._cmd(client, "goto", "nav", rnc.API_GOTARGET, req)
+                    self._cmd(client, "goto", "nav", seer.API_GOTARGET, req)
                 elif cmd == "free_goto":
                     seq += 1
                     x, y, theta, speed, wspeed = arg
@@ -1056,7 +489,7 @@ class RobotWorker(QThread):
                         req["max_speed"] = float(speed)
                     if wspeed:
                         req["max_wspeed"] = float(wspeed)
-                    self._cmd(client, "free goto", "nav", rnc.API_GOTARGET, req)
+                    self._cmd(client, "free goto", "nav", seer.API_GOTARGET, req)
                 elif cmd == "goto_list":
                     segments, loop, count = arg
                     if loop:
@@ -1079,24 +512,32 @@ class RobotWorker(QThread):
                 elif cmd == "resume":
                     self._cmd(client, "resume", "nav", 3002)
                 elif cmd == "seize":
-                    self._cmd(client, "seize control", "config",
-                              rnc.API_LOCK, {"nick_name": self._nick})
+                    resp = self._cmd(client, "seize control", "config",
+                                     seer.API_LOCK, {"nick_name": self._nick})
+                    # open the gate now instead of waiting for the ~5 s 1060
+                    # poll; that poll stays authoritative and will correct us
+                    if resp.get("ret_code", 0) == 0:
+                        self._has_control = True
                 elif cmd == "release":
-                    self._cmd(client, "release control", "config", rnc.API_UNLOCK)
+                    resp = self._cmd(client, "release control", "config",
+                                     seer.API_UNLOCK)
+                    if resp.get("ret_code", 0) == 0:
+                        self._has_control = False
+                        self._jog = None      # cannot keep driving without it
                 elif cmd == "reloc":
                     x, y, angle = arg
-                    self._cmd(client, "relocation", "control", rnc.API_RELOC,
+                    self._cmd(client, "relocation", "control", seer.API_RELOC,
                               {"x": x, "y": y, "angle": angle})
                 elif cmd == "estop":
                     self._cmd(client, "soft e-stop=%s" % arg, "other",
-                              rnc.API_SOFT_ESTOP, {"status": bool(arg)})
+                              seer.API_SOFT_ESTOP, {"status": bool(arg)})
                 elif cmd == "reconnect":
                     client.reconnect()
                     self._log("reconnect: all sockets dropped, "
                               "reconnecting on next poll")
                 elif cmd == "apply_model":
                     resp = self._cmd(client, "apply model", "config",
-                                     rnc.API_UPLOAD_MODEL, arg)
+                                     seer.API_UPLOAD_MODEL, arg)
                     if resp.get("ret_code", 0) == 0:
                         self.model_geometry.emit(chassis_geometry(arg))
                         self.model_loaded.emit(arg)
@@ -1119,12 +560,56 @@ class RobotWorker(QThread):
                           and _set_model_param(model, "laser", idx, "yaw",
                                                str(yaw_deg))):
                         resp = self._cmd(client, "apply calib", "config",
-                                         rnc.API_UPLOAD_MODEL, model)
+                                         seer.API_UPLOAD_MODEL, model)
                         if resp.get("ret_code", 0) == 0:
                             self.model_loaded.emit(model)
                             self._log("  rear lidar calibrated & uploaded (4200)")
                     else:
                         self._log("  could not set rear lidar params")
+                elif cmd == "verify_map":
+                    import hashlib
+                    import json as _json
+
+                    def _canon_md5(d):
+                        # 프레이밍 필드 제거 후 정규화 직렬화 — 재직렬화
+                        # 차이에 흔들리지 않는 내용 지문
+                        if not isinstance(d, dict):
+                            return None
+                        d = {k: v for k, v in d.items()
+                             if k not in ("ret_code", "err_msg", "create_on")}
+                        return hashlib.md5(_json.dumps(
+                            d, sort_keys=True, ensure_ascii=False)
+                            .encode()).hexdigest()
+
+                    info = arg or {}
+                    res = {"gui_name": info.get("name", "")}
+                    robot_name = client.loaded_map().get("current_map", "")
+                    res["robot_name"] = robot_name
+                    try:
+                        res["robot_md5"] = client.map_md5(
+                            [robot_name]).get(robot_name)
+                    except (seer.RobokitError, OSError) as exc:
+                        res["robot_md5"] = None
+                        self._log("map md5 (1302) failed: %s" % exc)
+                    fresh = client.download_map(robot_name)
+                    res["match_name"] = (info.get("name", "") == robot_name)
+                    res["match_content"] = (
+                        _canon_md5(info.get("raw")) == _canon_md5(fresh)
+                        and info.get("raw") is not None)
+                    lp = info.get("local_path") or ""
+                    if lp:                       # 로컬 파일이면 바이트 지문도
+                        try:
+                            with open(lp, "rb") as f:
+                                res["local_md5"] = hashlib.md5(
+                                    f.read()).hexdigest()
+                        except OSError:
+                            res["local_md5"] = None
+                    self._log("→ verify map: gui='%s' robot='%s' name %s, "
+                              "content %s"
+                              % (res["gui_name"], robot_name,
+                                 "OK" if res["match_name"] else "DIFF",
+                                 "OK" if res["match_content"] else "DIFF"))
+                    self.map_verified.emit(res)
                 elif cmd == "pull_map":
                     import json as _json
                     name = client.loaded_map().get("current_map", "") or ""
@@ -1133,24 +618,46 @@ class RobotWorker(QThread):
                     with open(arg, "w", encoding="utf-8") as f:
                         _json.dump(smap, f, ensure_ascii=False, indent=2)
                     self._log("← map '%s' saved to %s" % (name, arg))
+                    # reflect the pulled map on screen too (not just to file)
+                    try:
+                        points, curves, map_stations, graph = parse_smap(smap)
+                    except ValueError:
+                        points, curves, map_stations, graph = [], [], [], {}
+                    stations = client.stations() or map_stations
+                    self.map_loaded.emit({"name": name, "points": points,
+                                          "curves": curves, "stations": stations,
+                                          "graph": graph, "raw": smap})
+                    self._log("map refreshed on screen")
                 elif cmd == "push_map":
                     resp = self._cmd(client, "push map", "config",
-                                     rnc.API_UPLOAD_MAP, arg)
+                                     seer.API_UPLOAD_MAP, arg)
                     if resp.get("ret_code", 0) == 0:
+                        # 4010 only STORES the map; switch (2022) so the robot's
+                        # navigation actually uses it (else new nodes are "not
+                        # found"). Switch to the pushed map's own name.
+                        name = (arg.get("mapName") or arg.get("map_name")
+                                or client.loaded_map().get("current_map", ""))
+                        if name:
+                            sw = self._cmd(client, "switch map", "control",
+                                           seer.API_SWITCH_MAP,
+                                           {"map_name": name})
+                            if sw.get("ret_code", 0) == 0:
+                                self._log("active map switched (2022): %s"
+                                          % name)
                         self._load_map(client)   # redraw from the robot's map
-                        self._log("map pushed and reloaded")
+                        self._log("map pushed, switched and reloaded")
                 elif cmd == "start_mapping":
                     slam_type, real_time, params = arg
                     body = {"slam_type": slam_type, "real_time": real_time}
                     body.update(params)
                     resp = self._cmd(client, "start mapping", "other",
-                                     rnc.API_SLAM_START, body)
+                                     seer.API_SLAM_START, body)
                     if resp.get("ret_code", 0) == 0:
                         self._mapping = True
                         self.slam.emit(slam_type)
                 elif cmd == "stop_mapping":
                     self._mapping = False
-                    self._cmd(client, "end mapping", "other", rnc.API_SLAM_END)
+                    self._cmd(client, "end mapping", "other", seer.API_SLAM_END)
                     self.slam.emit(0)
                     # poll 1025 for the built map (may be empty at first)
                     smap = None
@@ -1159,7 +666,7 @@ class RobotWorker(QThread):
                             break
                         try:
                             st = client.slam_status(return_resultmap=True)
-                        except (rnc.RobokitError, OSError) as exc:
+                        except (seer.RobokitError, OSError) as exc:
                             self._log("slam status failed: %s" % exc)
                             break
                         rm = st.get("resultmap")
@@ -1176,7 +683,7 @@ class RobotWorker(QThread):
                         self._log("no scanned map returned")
                 elif cmd == "refresh":
                     self._emit_slow_status(client)
-            except (rnc.RobokitError, OSError) as exc:
+            except (seer.RobokitError, OSError) as exc:
                 self._log("ERROR: %s" % exc)
                 self.error.emit(str(exc))
                 self.msleep(500)
@@ -1198,12 +705,14 @@ class MapView(QWidget):
     edit_cancel = pyqtSignal()                        # Esc: back to select tool
     node_selected = pyqtSignal(str)                   # selected node ("" = none)
     edge_selected = pyqtSignal(str, str)              # selected edge a,b ("","")
+    selection_changed = pyqtSignal(list, list)        # multi: nodes, edges
 
     BG = QColor("#1a1c20")
     PT = QColor("#6a7078")
     PATH = QColor("#3d4450")
     STATION = QColor("#3b82f6")
     CHARGER = QColor("#f59e0b")
+    LANDMARK = QColor("#94a3b8")   # 회색 — 이동 목적지가 아닌 경유/기준점
     ROBOT = QColor("#ef4444")
     TEXT = QColor("#e5e7eb")
 
@@ -1227,6 +736,7 @@ class MapView(QWidget):
         self.route = []                         # station ids to highlight (green)
         self.chain = []                         # task-chain preview ids (purple)
         self._scale, self._cx, self._cy = 50.0, 0.0, 0.0
+        self._fitted = False        # auto-fit only once; then keep user's zoom
         self._drag = None
         self.relocate_mode = False
         self._reloc_drag = None                 # (wx, wy, cur_wx, cur_wy)
@@ -1239,6 +749,10 @@ class MapView(QWidget):
         self._path_cursor = None                # (wx, wy) rubber-band end
         self.edit_edges = []                    # [(a, b)] name pairs for hit-test
         self.edit_sel_edge = None               # selected edge (a, b)
+        self.edit_sel_edges = set()             # box-selected edges {(a, b), ...}
+        self.edit_sel_nodes = set()             # multi-selected nodes {name, ...}
+        self._box_drag = None                   # (x0, y0, x1, y1) screen box-select
+        self._box_additive = False              # Ctrl held when box started
         self.jog_key = None                     # callback(qt_key, pressed)->bool
         self.jog_stop = None                    # callback() to halt jog
         self.setMinimumSize(640, 480)
@@ -1288,6 +802,8 @@ class MapView(QWidget):
                        QPointF(*self.w2s(b["x"], b["y"])))
 
     def fit(self):
+        if self.width() <= 1 or self.height() <= 1:
+            return                      # not laid out yet; retry on next resize
         xs = [p[0] for p in self.points] + [s["x"] for s in self.stations]
         ys = [p[1] for p in self.points] + [s["y"] for s in self.stations]
         if not xs:
@@ -1296,6 +812,7 @@ class MapView(QWidget):
         spanx = max(max(xs) - min(xs), 1e-3)
         spany = max(max(ys) - min(ys), 1e-3)
         self._scale = 0.9 * min(self.width() / spanx, self.height() / spany)
+        self._fitted = True
 
     # -- world <-> screen ----------------------------------------------------
 
@@ -1371,19 +888,30 @@ class MapView(QWidget):
                         self.edit_link_node.emit(edge[0], edge[1])
                 self.update()
                 return
-            # select tool: node select+drag; else edge select; else clear
+            # select tool. Selection is EITHER nodes OR edges, never both.
+            #  - plain click node -> single node (+drag); plain empty -> box
+            #    select edges fully inside; Ctrl+click node/edge -> toggle into
+            #    the multi-selection of that kind (clears the other kind).
+            ctrl = bool(ev.modifiers() & Qt.ControlModifier)
             if s:
-                self.edit_sel_edge = None
-                self._select(s["id"])
-                self._node_drag = s["id"]
-            else:
-                edge = self.edge_at(ev.x(), ev.y())
-                self._select(None)
-                self.edit_sel_edge = edge
-                if edge:
-                    self.edge_selected.emit(edge[0], edge[1])
+                if ctrl:
+                    self._toggle_sel_node(s["id"])
                 else:
-                    self.edge_selected.emit("", "")
+                    self.edit_sel_edge = None
+                    self.edit_sel_edges = set()
+                    self.edit_sel_nodes = set()
+                    self._select(s["id"])   # -> node_selected -> shows panel
+                    self._node_drag = s["id"]
+                self.update()
+                return
+            if ctrl:
+                edge = self.edge_at(ev.x(), ev.y())
+                if edge:                        # Ctrl+click a path -> toggle it
+                    self._toggle_sel_edge(edge)
+                    self.update()
+                    return
+            self._box_additive = ctrl
+            self._box_drag = (ev.x(), ev.y(), ev.x(), ev.y())
             self.update()
             return
         if self.relocate_mode:
@@ -1401,7 +929,38 @@ class MapView(QWidget):
         self.edit_selected = name
         self.node_selected.emit(name or "")
 
+    def _emit_selection(self):
+        self.selection_changed.emit(
+            sorted(self.edit_sel_nodes),
+            [list(e) for e in sorted(self.edit_sel_edges)])
+
+    def _toggle_sel_node(self, name):
+        # nodes and edges are mutually exclusive
+        self.edit_sel_edges = set()
+        self.edit_sel_edge = None
+        self.edit_selected = None
+        if name in self.edit_sel_nodes:
+            self.edit_sel_nodes.discard(name)
+        else:
+            self.edit_sel_nodes.add(name)
+        self._emit_selection()
+
+    def _toggle_sel_edge(self, edge):
+        self.edit_sel_nodes = set()
+        self.edit_selected = None
+        self.edit_sel_edge = None
+        if edge in self.edit_sel_edges:
+            self.edit_sel_edges.discard(edge)
+        else:
+            self.edit_sel_edges.add(edge)
+        self._emit_selection()
+
     def mouseMoveEvent(self, ev):
+        if self._box_drag is not None:
+            self._box_drag = (self._box_drag[0], self._box_drag[1],
+                              ev.x(), ev.y())
+            self.update()
+            return
         if self._node_place is not None:
             wx, wy = self.s2w(ev.x(), ev.y())
             self._node_place = (self._node_place[0], self._node_place[1],
@@ -1429,6 +988,47 @@ class MapView(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, ev):
+        if self._box_drag is not None:
+            x0, y0, x1, y1 = self._box_drag
+            self._box_drag = None
+            if abs(x1 - x0) < 4 and abs(y1 - y0) < 4:
+                # tiny drag == click -> single edge select (or clear)
+                edge = self.edge_at(x1, y1)
+                self._select(None)
+                self.edit_sel_nodes = set()
+                self.edit_sel_edges = set()
+                self.edit_sel_edge = edge
+                if edge:                    # -> edge_selected -> shows panel
+                    self.edge_selected.emit(edge[0], edge[1])
+                else:
+                    self.edge_selected.emit("", "")
+            else:
+                # box-select edges whose BOTH endpoints are inside the box
+                # (edges only; never mixes node selection)
+                lo_x, hi_x = sorted((x0, x1))
+                lo_y, hi_y = sorted((y0, y1))
+                sel = set()
+                for a, b in self.edit_edges:
+                    sa, sb = self.by_id.get(a), self.by_id.get(b)
+                    if not sa or not sb:
+                        continue
+                    ax, ay = self.w2s(sa["x"], sa["y"])
+                    bx, by = self.w2s(sb["x"], sb["y"])
+                    if (lo_x <= ax <= hi_x and lo_y <= ay <= hi_y
+                            and lo_x <= bx <= hi_x and lo_y <= by <= hi_y):
+                        sel.add((a, b))
+                if self._box_additive:
+                    self.edit_sel_edges |= sel
+                else:
+                    self.edit_sel_edges = sel
+                self.edit_sel_nodes = set()
+                self._select(None)
+                self.edit_sel_edge = None
+                self.edge_selected.emit("", "")
+                self._emit_selection()
+            self.update()
+            self.edit_gesture_end.emit()
+            return
         if self._node_place is not None:
             x0, y0, x1, y1 = self._node_place
             angle = math.atan2(y1 - y0, x1 - x0)   # drag direction = heading
@@ -1457,7 +1057,8 @@ class MapView(QWidget):
         self.edit_gesture_end.emit()
 
     def wheelEvent(self, ev):
-        factor = 1.25 if ev.angleDelta().y() > 0 else 0.8
+        # wheel DOWN zooms in, wheel UP zooms out
+        factor = 1.25 if ev.angleDelta().y() < 0 else 0.8
         self._scale = max(2.0, min(2000.0, self._scale * factor))
         self.update()
 
@@ -1470,13 +1071,31 @@ class MapView(QWidget):
             self._path_from = None
             self._path_cursor = None
             self._node_drag = None
+            self._box_drag = None
+            self.edit_sel_edges = set()
+            self.edit_sel_nodes = set()
             self.update()
             self.edit_cancel.emit()
             ev.accept()
             return
         if self.edit_mode and ev.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            if self.edit_sel_nodes:             # multi-selected nodes -> delete
+                for nm in list(self.edit_sel_nodes):
+                    self.edit_delete_node.emit(nm)
+                self.edit_sel_nodes = set()
+                self._emit_selection()
+                ev.accept()
+                return
             if self.edit_selected:              # selected node -> delete it
                 self.edit_delete_node.emit(self.edit_selected)
+                ev.accept()
+                return
+            if self.edit_sel_edges:             # box-selected paths -> delete all
+                for a, b in list(self.edit_sel_edges):
+                    self.edit_link_node.emit(a, b)   # toggle off = remove edge
+                self.edit_sel_edges = set()
+                self.edit_sel_edge = None
+                self._emit_selection()
                 ev.accept()
                 return
             if self.edit_sel_edge:              # selected path -> delete it
@@ -1504,7 +1123,10 @@ class MapView(QWidget):
         super().focusOutEvent(ev)
 
     def resizeEvent(self, _ev):
-        self.fit()
+        # only auto-fit the very first time we get a real size; after that a
+        # resize (e.g. the edit panel appearing) must keep the user's zoom/pan
+        if not self._fitted:
+            self.fit()
 
     # -- painting --------------------------------------------------------------
 
@@ -1522,14 +1144,25 @@ class MapView(QWidget):
         for x0, y0, x1, y1 in self.curves:
             a, b = self.w2s(x0, y0), self.w2s(x1, y1)
             p.drawLine(QPointF(*a), QPointF(*b))
-        # highlight the edge selected in the editor
-        if self.edit_mode and self.edit_sel_edge:
-            sa = self.by_id.get(self.edit_sel_edge[0])
-            sb = self.by_id.get(self.edit_sel_edge[1])
-            if sa and sb:
-                p.setPen(QPen(QColor("#facc15"), 3))
-                p.drawLine(QPointF(*self.w2s(sa["x"], sa["y"])),
-                           QPointF(*self.w2s(sb["x"], sb["y"])))
+        # highlight selected edges (single click + box-selected multi)
+        if self.edit_mode:
+            hl = set(self.edit_sel_edges)
+            if self.edit_sel_edge:
+                hl.add(self.edit_sel_edge)
+            p.setPen(QPen(QColor("#facc15"), 3))
+            for a, b in hl:
+                sa, sb = self.by_id.get(a), self.by_id.get(b)
+                if sa and sb:
+                    p.drawLine(QPointF(*self.w2s(sa["x"], sa["y"])),
+                               QPointF(*self.w2s(sb["x"], sb["y"])))
+            # the box-select rubber-band
+            if self._box_drag is not None:
+                x0, y0, x1, y1 = self._box_drag
+                p.setPen(QPen(QColor("#facc15"), 1, Qt.DashLine))
+                p.setBrush(QColor(250, 204, 21, 30))
+                p.drawRect(QRectF(min(x0, x1), min(y0, y1),
+                                  abs(x1 - x0), abs(y1 - y0)))
+                p.setBrush(Qt.NoBrush)
 
         # live laser scan (1009): each lidar drawn as a soft translucent fan
         # (apex at the robot, sweeping through its beam endpoints) plus the
@@ -1587,8 +1220,11 @@ class MapView(QWidget):
             connected.add(b)
         for s in self.stations:
             sx, sy = self.w2s(s["x"], s["y"])
-            charger = "charge" in s.get("type", "").lower()
-            color = self.CHARGER if charger else self.STATION
+            typ = s.get("type", "").lower()
+            charger = "charge" in typ
+            landmark = "landmark" in typ      # 경유점 — 회색으로 구분
+            color = (self.CHARGER if charger
+                     else self.LANDMARK if landmark else self.STATION)
             if s["id"] in chain_order:
                 color = self.CHAIN
             elif s["id"] == self.target or s["id"] in self.route:
@@ -1627,7 +1263,8 @@ class MapView(QWidget):
                 p.setBrush(self.UNLINKED if unlinked else color)
                 p.drawEllipse(QPointF(sx, sy), 8, 8)
 
-            if self.edit_mode and s["id"] == self.edit_selected:
+            if self.edit_mode and (s["id"] == self.edit_selected
+                                   or s["id"] in self.edit_sel_nodes):
                 p.setPen(QPen(QColor("#facc15"), 2))
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(QPointF(sx, sy), 13, 13)
@@ -1723,11 +1360,14 @@ class MapTab(QWidget):
     """
 
     relocate_requested = pyqtSignal(float, float, float)   # x, y, angle(rad)
+    local_map_loaded = pyqtSignal(dict)   # a local .smap file loaded to display
 
     def __init__(self, worker, shared):
         super().__init__()
         self.worker = worker
         self.shared = shared            # {"graph": {...}, "station": "LMx"}
+        self._free_nav_warned = False   # Free Nav warns once per app session
+        self._has_control = False       # do we hold the robot's control lock?
         self.view = MapView()
 
         self.speed = QDoubleSpinBox()
@@ -1741,7 +1381,7 @@ class MapTab(QWidget):
         self.wspeed.setRange(0.0, 180.0)
         self.wspeed.setSingleStep(5.0)
         self.wspeed.setValue(30.0)
-        self.wspeed.setSuffix(" deg/s")
+        self.wspeed.setSuffix(" °/s")
         self.wspeed.setToolTip("max angular (rotation) speed for the next "
                                "move; 0 = use the map's configured speed")
         # Free / Path nav mode toggles: at most one active, both may be off.
@@ -1760,21 +1400,32 @@ class MapTab(QWidget):
             lambda on: on and self.nav_free.setChecked(False))
         self.nav_free.toggled.connect(
             lambda on: on and self.nav_path.setChecked(False))
-        self.reloc_mode = QCheckBox("Relocate mode")
-        self.reloc_mode.setToolTip("press at the robot's real position and "
-                                   "drag toward its heading, release to "
-                                   "relocate (2002)")
+        self.reloc_mode = QPushButton("Relocate")
+        self.reloc_mode.setCheckable(True)      # colored toggle
+        self.reloc_mode.setToolTip("toggle on, then press at the robot's real "
+                                   "position and drag toward its heading, "
+                                   "release to relocate (2002)")
+        self.reloc_mode.setStyleSheet(self._reloc_btn_style(False))
         self.reloc_mode.toggled.connect(self._set_reloc_mode)
         self.show_laser = QCheckBox("Show laser")
         self.show_laser.setToolTip("overlay the robot's live laser scan (1009)")
         self.show_laser.toggled.connect(self._set_show_laser)
         self.show_laser.setChecked(True)        # laser overlay on by default
         self.pull_map = QPushButton("Pull Map")
-        self.pull_map.setToolTip("download the robot's current map (4011) "
-                                 "and save it as a local .smap file")
+        self.pull_map.setToolTip("download the robot's current map (4011), "
+                                 "save it as a local .smap file, and redraw "
+                                 "it on screen")
         self.push_map = QPushButton("Push Map")
-        self.push_map.setToolTip("upload a local .smap file to the robot "
-                                 "and apply it (4010)")
+        self.push_map.setToolTip("GUI 에 떠 있는 맵(편집 중이면 편집본)을 "
+                                 "로봇에 올리고 적용 (4010). 로컬 파일을 "
+                                 "올리려면 Load Map 으로 먼저 띄운 뒤 Push")
+        self.load_map = QPushButton("Load Map")
+        self.load_map.setToolTip("open a local .smap file and display it "
+                                 "(does not upload to the robot)")
+        self.verify_map = QPushButton("Verify Map")
+        self.verify_map.setToolTip("GUI 에 떠 있는 맵과 로봇에 로드된 맵이 "
+                                   "같은지 검사 — 이름(1300)·내용(4011 "
+                                   "재다운로드 비교)·로봇 파일 MD5(1302)")
         self.map_start = QPushButton("Start Mapping")
         self.map_start.setToolTip("start SLAM map scanning (6100); a mapping-"
                                   "parameters dialog opens, then drive with jog")
@@ -1803,8 +1454,8 @@ class MapTab(QWidget):
         self.jog_ang = QDoubleSpinBox()
         self.jog_ang.setRange(0.0, 90.0)
         self.jog_ang.setSingleStep(5.0)
-        self.jog_ang.setValue(30.0)
-        self.jog_ang.setSuffix(" deg/s")
+        self.jog_ang.setValue(10.0)
+        self.jog_ang.setSuffix(" °/s")
         self.jog_ang.setToolTip("jog rotation speed")
 
         top = QHBoxLayout()
@@ -1812,12 +1463,14 @@ class MapTab(QWidget):
         top.addWidget(self.speed)
         top.addWidget(QLabel("max rot:"))
         top.addWidget(self.wspeed)
+        top.addWidget(self.reloc_mode)
         top.addWidget(self.nav_path)
         top.addWidget(self.nav_free)
-        top.addWidget(self.reloc_mode)
         top.addWidget(self.show_laser)
-        top.addWidget(self.pull_map)
         top.addWidget(self.push_map)
+        top.addWidget(self.pull_map)
+        top.addWidget(self.load_map)
+        top.addWidget(self.verify_map)
         top.addStretch(1)
         top.addWidget(self.map_start)
         top.addWidget(self.map_save)
@@ -1835,15 +1488,20 @@ class MapTab(QWidget):
 
         # --- node/path editor ---------------------------------------------
         self._raw_smap = None                   # last downloaded map
+        self._local_map_path = ""               # Load Map 로 연 로컬 파일 경로
         self._edit_smap = None                  # working copy being edited
         self._sel_node = None                   # selected node name (panel)
         self._undo_stack = []                   # snapshots for Undo (Ctrl+Z)
         self._redo_stack = []                   # snapshots for Redo (Ctrl+Y)
         self._move_gesture = False              # a node-move drag is in progress
-        self.edit_mode = QCheckBox("Edit")
+        self.edit_mode = QPushButton("Edit")
+        self.edit_mode.setCheckable(True)       # colored toggle (like Seize)
         self.edit_mode.setToolTip("enter map editing (nodes / paths)")
+        self.edit_mode.setMinimumHeight(34)
+        self.edit_mode.setMinimumWidth(96)
+        self.edit_mode.setStyleSheet(self._edit_btn_style(False))
         self.edit_mode.toggled.connect(self._set_edit_mode)
-        # vertical icon tool palette (RoboShop-style), left of the map view
+        # S/N/P/D icon tool palette (RoboShop-style), sits in the edit row
         self.tool_select = QPushButton("S")
         self.tool_select.setToolTip("Select / move")
         self.tool_node = QPushButton("N")
@@ -1871,18 +1529,17 @@ class MapTab(QWidget):
                   self.tool_delete, self.edit_undo, self.edit_redo,
                   self.edit_save, self.edit_apply):
             b.setEnabled(False)
-        palette = QVBoxLayout()
-        palette.addWidget(self.tool_select)
-        palette.addWidget(self.tool_node)
-        palette.addWidget(self.tool_path)
-        palette.addWidget(self.tool_delete)
-        palette.addStretch(1)
         editrow = QHBoxLayout()
         editrow.addWidget(self.edit_mode)
         editrow.addWidget(self.edit_undo)
         editrow.addWidget(self.edit_redo)
         editrow.addWidget(self.edit_save)
         editrow.addWidget(self.edit_apply)
+        editrow.addSpacing(28)              # gap before the S/N/P/D tool palette
+        editrow.addWidget(self.tool_select)
+        editrow.addWidget(self.tool_node)
+        editrow.addWidget(self.tool_path)
+        editrow.addWidget(self.tool_delete)
         editrow.addStretch(1)
 
         # right-side map property panel (RoboShop-style), read-only metadata
@@ -1962,6 +1619,27 @@ class MapTab(QWidget):
         ebl.addStretch(1)
         self.edge_box.setVisible(False)
 
+        # batch panel: shown when multiple nodes OR paths are selected, to set
+        # a property (e.g. maxspeed) on all of them at once
+        self._batch_kind = None
+        self._batch_nodes = []
+        self._batch_edges = []
+        self._batch_widgets = {}
+        self.batch_box = QGroupBox("Batch")
+        self.batch_box.setMaximumWidth(230)
+        self.batch_form = QGridLayout()
+        self.batch_form.setVerticalSpacing(3)
+        _bw = QWidget()
+        _bw.setLayout(self.batch_form)
+        self.btn_batch_apply = QPushButton("Apply to selected")
+        self.btn_batch_apply.clicked.connect(self._apply_batch)
+        bbl = QVBoxLayout(self.batch_box)
+        bbl.addWidget(QLabel("check a field + set value → Apply"))
+        bbl.addWidget(_bw)
+        bbl.addWidget(self.btn_batch_apply)
+        bbl.addStretch(1)
+        self.batch_box.setVisible(False)
+
         # fixed-width right panel so showing/hiding a property box never
         # resizes the map view (which would re-fit and make the map jump)
         self.prop_panel = QWidget()
@@ -1971,10 +1649,10 @@ class MapTab(QWidget):
         ppl.addWidget(self.map_box)
         ppl.addWidget(self.node_box)
         ppl.addWidget(self.edge_box)
+        ppl.addWidget(self.batch_box)
         ppl.addStretch(1)
 
         body = QHBoxLayout()
-        body.addLayout(palette)
         body.addWidget(self.view, 1)
         body.addWidget(self.prop_panel)
 
@@ -1985,8 +1663,13 @@ class MapTab(QWidget):
         lay.addLayout(body, 1)
         self.view.station_clicked.connect(self._on_click)
         self.view.relocate_pose.connect(self.relocate_requested)
+        # one relocate gesture disarms the toggle (single-shot relocate)
+        self.view.relocate_pose.connect(
+            lambda *_: self.reloc_mode.setChecked(False))
         self.pull_map.clicked.connect(self._pull_map)
         self.push_map.clicked.connect(self._push_map)
+        self.load_map.clicked.connect(self._load_map_file)
+        self.verify_map.clicked.connect(self._verify_map)
         self.map_start.clicked.connect(self._start_mapping)
         self.map_save.clicked.connect(self._save_map)
         self.map_complete.clicked.connect(self._complete_scan)
@@ -2010,6 +1693,7 @@ class MapTab(QWidget):
         self.view.edit_delete_node.connect(self._edit_delete_node)
         self.view.node_selected.connect(self.on_node_selected)
         self.view.edge_selected.connect(self.on_edge_selected)
+        self.view.selection_changed.connect(self.on_selection_changed)
         # keyboard jog is handled by the map view, but only while IT has focus
         self.view.jog_key = self._on_jog_key
         self.view.jog_stop = self.worker.stop_jog
@@ -2020,6 +1704,7 @@ class MapTab(QWidget):
             self.worker.stop_jog()
         else:
             self.edit_mode.setChecked(False)   # modes are mutually exclusive
+            self.reloc_mode.setChecked(False)
             self.view.setFocus()      # so WASD works right after checking
         self.hint.setText(
             "JOG (map focused): W/↑ fwd  S/↓ back  A/← turn L  D/→ turn R  "
@@ -2057,7 +1742,9 @@ class MapTab(QWidget):
     def _set_reloc_mode(self, on):
         if on:
             self.edit_mode.setChecked(False)   # modes are mutually exclusive
+            self.jog_mode.setChecked(False)
         self.view.relocate_mode = on
+        self.reloc_mode.setStyleSheet(self._reloc_btn_style(on))
         self.hint.setText(
             "RELOCATE: press at robot position, drag toward heading, release"
             if on else "click a node to move (auto-routed); "
@@ -2069,39 +1756,78 @@ class MapTab(QWidget):
             self.view.set_laser([])
 
     def _pull_map(self):
-        from PyQt5.QtWidgets import QFileDialog
-        name = self.shared.get("map_name") or "map"
+        maps_dir = os.path.join(_PROJECT_DIR, "maps")
+        os.makedirs(maps_dir, exist_ok=True)
+        # 기본 파일명 = 받은 시각 (map 이름은 파일 안에 이미 들어있다)
+        default = os.path.join(maps_dir,
+                               time.strftime("%Y%m%d_%H%M%S.smap"))
         path, _ = QFileDialog.getSaveFileName(
-            self, "Pull map from robot (4011)", name + ".smap",
+            self, "Pull map from robot (4011)", default,
             "SEER map (*.smap *.json);;All (*)")
         if not path:
             return
         self.worker.request_pull_map(path)
-        self.hint.setText("pulling map (4011) -> %s" % path)
+        self.hint.setText("pulling map (4011) -> %s (also redrawing)" % path)
 
     def _push_map(self):
+        """GUI 에 떠 있는 맵(편집 중이면 편집본)을 로봇에 올린다 (4010).
+
+        파일 선택 없음 — 화면에 보이는 그 맵이 올라간다. 로컬 파일을
+        올리려면 먼저 Load Map 으로 화면에 띄운 뒤 Push 한다.
+        """
+        smap = self._cur_smap()
+        if not smap:
+            self.hint.setText("push: no map on screen yet")
+            return
+        md = smap_metadata(smap)
+        name = md.get("name") or self.shared.get("map_name", "") or "(이름 없음)"
+        if QMessageBox.question(
+                self, "Push map",
+                "GUI 에 떠 있는 맵을 로봇에 올리고 적용할까요 (4010)?\n\n"
+                "맵: %s\n점 %s · 노드 %s · 경로 %s\n\n"
+                "로봇이 이 맵을 저장하고 전환합니다 — 안전을 확인하세요."
+                % (name, md.get("spots"), md.get("locations"),
+                   md.get("paths")),
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.worker.request_push_map(smap)
+        self.hint.setText("push requested (4010): %s" % name)
+
+    def _verify_map(self):
+        """GUI 에 떠 있는 맵과 로봇에 로드된 맵의 일치 검사를 요청."""
+        if self._raw_smap is None:
+            self.hint.setText("verify: no map on screen yet")
+            return
+        self.worker.request_verify_map({
+            "name": self.shared.get("map_name", ""),
+            "raw": self._raw_smap,
+            "local_path": self._local_map_path})
+        self.hint.setText("verifying map against robot…")
+
+    def _load_map_file(self):
+        """Open a local .smap file and display it (no upload to the robot)."""
+        import os
         from PyQt5.QtWidgets import QFileDialog
         path, _ = QFileDialog.getOpenFileName(
-            self, "Push map file to robot (4010)", "",
+            self, "Load map file (local)", "",
             "SEER map (*.smap *.json);;All (*)")
         if not path:
             return
         try:
             import json as _json
             with open(path, encoding="utf-8") as f:
-                smap = _json.load(f)
+                raw = _json.load(f)
+            points, curves, stations, graph = parse_smap(raw)
         except (OSError, ValueError) as exc:
-            self.hint.setText("push aborted, cannot read file: %s" % exc)
+            self.hint.setText("load aborted, cannot read map: %s" % exc)
             return
-        if QMessageBox.question(
-                self, "Push map",
-                "Upload this map to the robot and apply it (4010)?\n%s\n"
-                "The robot stores/switches to this map — make sure it is safe."
-                % path,
-                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
-        self.worker.request_push_map(smap)
-        self.hint.setText("push requested (4010): %s" % path)
+        name = smap_metadata(raw).get("name") or os.path.basename(path)
+        self._local_map_path = path             # Verify Map 의 바이트 비교용
+        self.local_map_loaded.emit({"name": name, "points": points,
+                                    "curves": curves, "stations": stations,
+                                    "graph": graph, "raw": raw,
+                                    "local_path": path})
+        self.hint.setText("loaded local map: %s" % path)
 
     # -- SLAM mapping ------------------------------------------------------
 
@@ -2207,6 +1933,51 @@ class MapTab(QWidget):
         self._raw_smap = raw
         self._refresh_map_props()
 
+    @staticmethod
+    def _edit_btn_style(active):
+        # green filled when editing (mirrors the Seize/Pause colored toggles)
+        if active:
+            return ("QPushButton{background:#16a34a;color:#fff;font-weight:bold;"
+                    "border:2px solid #14532d;border-radius:4px;"
+                    "padding:3px 12px;}")
+        return ""
+
+    @staticmethod
+    def _reloc_btn_style(active):
+        # amber filled while relocate mode is armed (distinct from Edit green)
+        if active:
+            return ("QPushButton{background:#f59e0b;color:#111;font-weight:bold;"
+                    "border:2px solid #b45309;border-radius:4px;"
+                    "padding:3px 12px;}")
+        return ""
+
+    def set_has_control(self, on):
+        """Told by the robot's 1060 lock status whether WE hold control."""
+        self._has_control = bool(on)
+        self._refresh_enabled()
+
+    def _refresh_enabled(self):
+        """Single source of truth for which commands are usable.
+
+        Two independent gates:
+          - Edit mode locks out the other modes (one mode at a time).
+          - Commanding the robot also needs the control lock. The worker
+            refuses these commands anyway; disabling the buttons just makes
+            the REASON visible instead of silently dropping the command.
+        Read-only actions (Pull/Load map) never need control.
+        """
+        editing = self.edit_mode.isChecked()
+        for w in (self.pull_map, self.load_map):        # read-only
+            w.setEnabled(not editing)
+        allow = (not editing) and self._has_control     # commands the robot
+        for w in (self.push_map, self.nav_path, self.nav_free,
+                  self.map_start, self.reloc_mode, self.jog_mode):
+            w.setEnabled(allow)
+        self.edit_apply.setEnabled(editing and self._has_control)
+        if not self._has_control:
+            self.hint.setText("no control — press Seize Control to command "
+                              "the robot")
+
     def _set_edit_mode(self, on):
         if on:
             if not self._raw_smap:
@@ -2223,10 +1994,14 @@ class MapTab(QWidget):
             self.view.edit_mode = True
             self.view.edit_selected = None
             for b in (self.tool_select, self.tool_node, self.tool_path,
-                      self.tool_delete, self.edit_save, self.edit_apply):
-                b.setEnabled(True)
+                      self.tool_delete, self.edit_save):
+                b.setEnabled(True)      # editing itself never needs control;
+            #                             Apply (Push) does -> _refresh_enabled
             self.tool_select.setChecked(True)
             self.view.edit_tool = "select"
+            self.edit_mode.setText("Exit Edit")
+            self.edit_mode.setStyleSheet(self._edit_btn_style(True))
+            self._refresh_enabled()             # final word on what is usable
             self._refresh_edit_view()           # populate edit_edges (links) now
             self.view.setFocus()
             self.hint.setText("EDIT — pick Node (click to add) or Path "
@@ -2278,6 +2053,9 @@ class MapTab(QWidget):
             self._sel_node = None
             self.view.edit_selected = None
             self.view.edit_sel_edge = None
+            self._refresh_enabled()             # restore what is allowed
+            self.edit_mode.setText("Edit")
+            self.edit_mode.setStyleSheet(self._edit_btn_style(False))
             self._refresh_map_props()
             self._undo_stack.clear()
             self._redo_stack.clear()
@@ -2474,9 +2252,96 @@ class MapTab(QWidget):
             else:
                 w.setEnabled(on)
 
+    # -- multi-selection batch editing ------------------------------------
+
+    def on_selection_changed(self, nodes, edges):
+        """Route multi-selection: 1 -> single panel, >1 -> batch panel."""
+        edges = [tuple(e) for e in edges]
+        if len(nodes) > 1:
+            self._show_batch("node", nodes, [])
+        elif len(nodes) == 1 and not edges:
+            self.batch_box.setVisible(False)
+            self.on_node_selected(nodes[0])
+        elif len(edges) > 1:
+            self._show_batch("edge", [], edges)
+        elif len(edges) == 1 and not nodes:
+            self.batch_box.setVisible(False)
+            self.on_edge_selected(*edges[0])
+        else:
+            self.node_box.setVisible(False)
+            self.edge_box.setVisible(False)
+            self.batch_box.setVisible(False)
+
+    def _show_batch(self, kind, nodes, edges):
+        from PyQt5.QtWidgets import QLineEdit
+        self.node_box.setVisible(False)
+        self.edge_box.setVisible(False)
+        while self.batch_form.count():
+            w = self.batch_form.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self._batch_kind = kind
+        self._batch_nodes = list(nodes)
+        self._batch_edges = list(edges)
+        self._batch_widgets = {}
+        if kind == "edge":
+            self.batch_box.setTitle("Batch — %d paths" % len(edges))
+            specs = [("direction", "enum"), ("movestyle", "int"),
+                     ("maxspeed", "double"), ("holdDir", "double")]
+        else:
+            self.batch_box.setTitle("Batch — %d nodes" % len(nodes))
+            specs = [("type", "class"), ("angle", "double")]
+        for r, (key, kind2) in enumerate(specs):
+            chk = QCheckBox(key)
+            self.batch_form.addWidget(chk, r, 0)
+            if kind2 == "enum":
+                w = QComboBox()
+                w.addItems(["forward", "backward"])
+            elif kind2 == "class":
+                w = QComboBox()
+                w.addItems(["LandMark", "LocationMark", "ChargePoint",
+                            "ParkPoint"])
+            else:
+                w = QLineEdit()
+                w.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.batch_form.addWidget(w, r, 1)
+            self._batch_widgets[key] = (chk, w, kind2)
+        self.batch_box.setVisible(True)
+
+    def _apply_batch(self):
+        if not self._edit_smap or not self._batch_kind:
+            return
+        for key, (chk, w, kind2) in self._batch_widgets.items():
+            if not chk.isChecked():
+                continue
+            try:
+                if self._batch_kind == "edge":
+                    typ = "int" if kind2 in ("enum", "int") else "double"
+                    if kind2 == "enum":
+                        value = w.currentIndex()
+                    elif kind2 == "int":
+                        value = int(float(w.text()))
+                    else:
+                        value = float(w.text())
+                    for a, b in self._batch_edges:
+                        smap_add_edge_prop(self._edit_smap, a, b, key, typ, value)
+                        smap_add_edge_prop(self._edit_smap, b, a, key, typ, value)
+                else:                            # node batch
+                    for name in self._batch_nodes:
+                        if key == "type":
+                            smap_set_station_class(self._edit_smap, name,
+                                                   w.currentText())
+                        elif key == "angle":
+                            smap_set_station_dir(self._edit_smap, name,
+                                                 math.radians(float(w.text())))
+            except ValueError:
+                continue
+        self._refresh_edit_view()
+
     def on_node_selected(self, name):
         """Populate (or hide) the right-side node property panel."""
         smap = self._cur_smap()
+        self.batch_box.setVisible(False)        # single select hides batch
         if not name or not smap:
             self._sel_node = None
             self.node_box.setVisible(False)
@@ -2552,6 +2417,7 @@ class MapTab(QWidget):
         """Populate (or hide) the right-side path panel. Each direction
         (a->b, b->a) is a separate curve with its own attributes."""
         smap = self._cur_smap()
+        self.batch_box.setVisible(False)        # single select hides batch
         if not a or not b or not smap:
             self._sel_edge = None
             self.edge_box.setVisible(False)
@@ -2677,7 +2543,11 @@ class MapTab(QWidget):
                 "The robot switches to this edited map — make sure it is safe.",
                 QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
             self.worker.request_push_map(self._edit_smap)
-            self.hint.setText("edited map pushed (4010)")
+            self.hint.setText("edited map pushed (4010) — leaving edit mode")
+            # the pushed map is now authoritative: commit it so leaving edit
+            # mode doesn't re-prompt about "unsaved edits", then exit edit mode
+            self._raw_smap = self._edit_smap
+            self.edit_mode.setChecked(False)
 
     def _on_click(self, station_id):
         # show the clicked node's properties (read-only unless in edit mode)
@@ -2685,25 +2555,30 @@ class MapTab(QWidget):
         # no nav mode selected -> clicking a node just shows it, never moves
         if not (self.nav_free.isChecked() or self.nav_path.isChecked()):
             return
+        # LandMark 는 경로 경유/기준점 — 로봇의 스테이션 목록(1301)에 없어
+        # 이동 목적지로 보낼 수 없다 (맵 기준 렌더라 화면에는 보임)
+        s_info = self.view.by_id.get(station_id) or {}
+        if "landmark" in s_info.get("type", "").lower():
+            self.hint.setText("%s 는 LandMark(경유점) — 이동 목적지가 "
+                              "아닙니다" % station_id)
+            return
         speed = self.speed.value()
         wspeed_deg = self.wspeed.value()
         # API wants max_wspeed in rad/s; the UI takes deg/s
         wspeed = math.radians(wspeed_deg) if wspeed_deg else None
-        # confirm before moving the robot (an accidental click must not launch it)
-        mode = "Free Nav" if self.nav_free.isChecked() else "Path Nav"
-        limits = []
-        if speed:
-            limits.append("%.1f m/s" % speed)
-        if wspeed_deg:
-            limits.append("%.0f deg/s" % wspeed_deg)
-        if QMessageBox.question(
-                self, "Navigate",
-                "Move to '%s' via %s%s?"
-                % (station_id, mode,
-                   " at " + ", ".join(limits) if limits else ""),
-                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
         if self.nav_free.isChecked():
+            # Free Nav is risky (straight line to the target, ignoring the path
+            # network). Warn ONCE per app session, then go straight through.
+            if not self._free_nav_warned:
+                if QMessageBox.warning(
+                        self, "Free Nav",
+                        "Free Nav drives the robot straight to the target, "
+                        "ignoring the path network.\n"
+                        "This warning is shown only once this session.\n\n"
+                        "Continue with Free Nav?",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+                self._free_nav_warned = True
             s = self.view.by_id.get(station_id)
             if not s:
                 return
@@ -2712,6 +2587,19 @@ class MapTab(QWidget):
             self.worker.request_free_goto(s["x"], s["y"], s.get("r", 0.0),
                                           speed or None, wspeed)
             self.hint.setText("free-navigating to %s" % station_id)
+            return
+        # Path Nav: confirm each click (an accidental click must not launch it)
+        limits = []
+        if speed:
+            limits.append("%.1f m/s" % speed)
+        if wspeed_deg:
+            limits.append("%.0f °/s" % wspeed_deg)
+        if QMessageBox.question(
+                self, "Navigate",
+                "Move to '%s' via Path Nav%s?"
+                % (station_id,
+                   " (limit " + ", ".join(limits) + ")" if limits else ""),
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         # Path Nav: the robot reports its real path (1020) while running; this
         # is just a first guess until that arrives
@@ -3066,11 +2954,15 @@ class LogTab(QWidget):
         self.view.setStyleSheet("font-family:monospace;")
         self.autoscroll = QCheckBox("auto-scroll")
         self.autoscroll.setChecked(True)
+        save = QPushButton("Save")
+        save.setToolTip("로그 내용을 파일로 저장 (기본 위치 log/ 폴더)")
+        save.clicked.connect(self._save)
         clear = QPushButton("Clear")
         clear.clicked.connect(self.view.clear)
         top = QHBoxLayout()
         top.addWidget(self.autoscroll)
         top.addStretch(1)
+        top.addWidget(save)
         top.addWidget(clear)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
@@ -3081,6 +2973,24 @@ class LogTab(QWidget):
         if self.autoscroll.isChecked():
             self.view.verticalScrollBar().setValue(
                 self.view.verticalScrollBar().maximum())
+
+    def _save(self):
+        text = self.view.toPlainText()
+        if not text.strip():
+            return
+        log_dir = os.path.join(_PROJECT_DIR, "log")
+        os.makedirs(log_dir, exist_ok=True)
+        default = os.path.join(log_dir,
+                               time.strftime("seer_gui_%Y%m%d_%H%M%S.log"))
+        path, _ = QFileDialog.getSaveFileName(self, "로그 저장", default,
+                                              "Log (*.log);;All (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError as exc:
+            self.append("[log save failed] %s" % exc)
 
 
 class ModelView(QWidget):
@@ -3098,6 +3008,9 @@ class ModelView(QWidget):
     AXIS = QColor("#e5e7eb")
 
     WHEEL = QColor("#111418")           # tyre (dark)
+
+    # click on a drawn element -> select it: kind in {chassis, laser, wheel}
+    element_clicked = pyqtSignal(str, int)
 
     def __init__(self):
         super().__init__()
@@ -3125,21 +3038,61 @@ class ModelView(QWidget):
         self.selected = None
         self.update()
 
-    def paintEvent(self, _ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), self.BG)
+    def _transform(self):
+        """Shared geometry + robot-frame->screen mapping (used by paint and
+        by click hit-testing so they never diverge)."""
         head = self.geom.get("head") or 0.5
         tail = self.geom.get("tail") or 0.5
         width = self.geom.get("width") or 0.5
         rot = self.geom.get("rot_radius") or max(head, tail, width / 2)
-
         cx, cy = self.width() / 2, self.height() / 2
         span = max(rot * 2.3, 0.1)
         scale = 0.9 * min(self.width(), self.height()) / span
 
         def to_s(rx, ry):               # robot frame (x fwd, y left) -> screen
             return (cx - ry * scale, cy - rx * scale)   # +x up, +y left
+        return head, tail, width, rot, cx, cy, scale, to_s
+
+    def mousePressEvent(self, ev):
+        """Click a drawn element -> emit element_clicked so the tab selects it.
+        Priority: wheels (small, on top) -> chassis body -> laser sectors."""
+        from PyQt5.QtGui import QPainterPath
+        pt = QPointF(ev.x(), ev.y())
+        head, tail, width, rot, cx, cy, scale, to_s = self._transform()
+        # wheels first (smallest, drawn on top of the chassis)
+        for j, wh in enumerate(self.wheels):
+            sx, sy = to_s(wh.get("x") or 0.0, wh.get("y") or 0.0)
+            if math.hypot(pt.x() - sx, pt.y() - sy) <= 16:
+                self.element_clicked.emit("wheel", j)
+                return
+        # chassis body (solid rectangle)
+        hw = width / 2
+        chassis = QPolygonF([QPointF(*to_s(*a)) for a in
+                             ((head, hw), (head, -hw), (-tail, -hw), (-tail, hw))])
+        if chassis.containsPoint(pt, Qt.OddEvenFill):
+            self.element_clicked.emit("chassis", 0)
+            return
+        # laser sectors (background fans, click the part outside the chassis)
+        for i, la in enumerate(self.lasers):
+            yaw = math.radians(la.get("yaw") or 0.0)
+            amin = la.get("minAngle", -130.0) or -130.0
+            amax = la.get("maxAngle", 130.0) or 130.0
+            r = rot * 0.55 * scale
+            sxx, syy = to_s(la.get("x") or 0.0, la.get("y") or 0.0)
+            start = math.degrees(yaw) + 90 + amin
+            path = QPainterPath()
+            path.moveTo(sxx, syy)
+            path.arcTo(QRectF(sxx - r, syy - r, 2 * r, 2 * r), start, amax - amin)
+            path.closeSubpath()
+            if path.contains(pt):
+                self.element_clicked.emit("laser", i)
+                return
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), self.BG)
+        head, tail, width, rot, cx, cy, scale, to_s = self._transform()
 
         # rotation-radius dashed circle
         p.setPen(QPen(self.RING, 1, Qt.DashLine))
@@ -3214,6 +3167,7 @@ class ModelTab(QWidget):
     def __init__(self):
         super().__init__()
         self._model = None                        # currently loaded model dict
+        self._has_control = False                 # uploading (4200) needs it
         self._geom = {}
         self._lasers = []
         self._wheels = []
@@ -3234,9 +3188,10 @@ class ModelTab(QWidget):
         self.name.setStyleSheet("font-weight:bold;")
         bar.addWidget(self.name)
 
-        # left: device list (chassis + lasers)
+        # left: device list (chassis + lasers). Fixed width so the centre
+        # view never resizes when the selection changes.
         self.tree = QListWidget()
-        self.tree.setMaximumWidth(200)
+        self.tree.setFixedWidth(190)
         self.tree.currentRowChanged.connect(self._on_select)
 
         # centre: graphical model view
@@ -3249,7 +3204,9 @@ class ModelTab(QWidget):
         self._prop_inner = QWidget()
         self._prop_inner.setLayout(self.prop)
         self.prop_box = QGroupBox("Property window")
-        self.prop_box.setMinimumWidth(240)
+        # fixed width: the panel must not grow/shrink with the longest label
+        # (e.g. "useForLocalization:") or the centre view would rescale
+        self.prop_box.setFixedWidth(300)
         pbl = QVBoxLayout(self.prop_box)
         pbl.setContentsMargins(4, 4, 4, 4)
         pbl.addWidget(self._prop_inner)
@@ -3272,7 +3229,18 @@ class ModelTab(QWidget):
         self.btn_load.clicked.connect(self._load_file)
         self.btn_save.clicked.connect(self._save_file)
         self.btn_apply.clicked.connect(self._apply)
+        self.view.element_clicked.connect(self._on_view_click)
         # btn_download is wired by MainWindow (needs the worker)
+
+    def _on_view_click(self, kind, idx):
+        """A click on the drawing selects the matching device-list row."""
+        if kind == "chassis":
+            row = 0
+        elif kind == "laser":
+            row = 1 + idx
+        else:                                   # wheel
+            row = 1 + len(self._lasers) + idx
+        self.tree.setCurrentRow(row)            # -> _on_select updates the panel
 
     # -- data in --------------------------------------------------------------
 
@@ -3283,7 +3251,14 @@ class ModelTab(QWidget):
         self.name.setText("Model name: %s" % model.get("model", "-"))
         self.on_geometry(chassis_geometry(model))
         self._rebuild_tree()
-        self.btn_apply.setEnabled(True)
+        self.btn_apply.setEnabled(self._has_control)
+
+    def set_has_control(self, on):
+        """Uploading a model (4200) reconfigures the robot -> needs control."""
+        self._has_control = bool(on)
+        self.btn_apply.setEnabled(bool(self._model) and self._has_control)
+        self.btn_apply.setToolTip("" if self._has_control
+                                  else "press Seize Control first")
 
     def on_geometry(self, geom):
         self._geom = geom or {}
@@ -3505,6 +3480,7 @@ class MainWindow(QMainWindow):
         w.lidar_config.connect(self.model_tab.on_lidar)
         w.log_line.connect(self.log_tab.append)
         self.map_tab.relocate_requested.connect(self._relocate)
+        self.map_tab.local_map_loaded.connect(self._on_map)  # local .smap file
         self.status_tab.recover_requested.connect(self._recover_estop)
         self.status_tab.reconnect_requested.connect(self._reconnect)
         self.status_tab.refresh_requested.connect(self._refresh_status)
@@ -3512,6 +3488,7 @@ class MainWindow(QMainWindow):
         w.connected.connect(self._on_connected)
         w.slam.connect(self.map_tab.on_slam)
         w.map_scanned.connect(self.map_tab.on_map_scanned)
+        w.map_verified.connect(self._on_map_verified)
         w.lasers_raw.connect(self.calib_tab.bridge.on_lasers)
         self.calib_tab.bridge.apply_requested.connect(self._calib_apply)
         # persistent localization-confidence readout on the status bar
@@ -3524,6 +3501,9 @@ class MainWindow(QMainWindow):
         self.model_tab.apply_requested.connect(self.worker.request_apply_model)
         self.model_tab.btn_download.clicked.connect(self._download_model)
         w.error.connect(lambda m: self.statusBar().showMessage(m, 5000))
+        # start locked down: we hold no control until the robot's 1060 poll (or
+        # a successful Seize) says otherwise
+        self._apply_control_gate()
         w.start()
 
     def _download_model(self):
@@ -3551,12 +3531,40 @@ class MainWindow(QMainWindow):
     def _on_map(self, data):
         self.map_tab.view.set_map(data)
         self.map_tab.set_raw_smap(data.get("raw"))
+        # 로봇에서 받은 맵이면 로컬 파일 추적 해제 (Verify Map 바이트 비교용)
+        self.map_tab._local_map_path = data.get("local_path", "")
         self.shared["graph"] = data.get("graph", {})
         self.shared["map_name"] = data.get("name", "")
         self.chain_tab.set_stations([s["id"] for s in data["stations"]])
         self.statusBar().showMessage(
             "map: %s  (stations: %d, points: %d)"
             % (data["name"], len(data["stations"]), len(data["points"])), 0)
+
+    def _on_map_verified(self, r):
+        """Verify Map 결과 — 이름·내용 비교 + 로봇 파일 MD5 표시."""
+        name_ok = bool(r.get("match_name"))
+        content_ok = bool(r.get("match_content"))
+        ok = name_ok and content_ok
+        lines = ["GUI 맵:  %s" % (r.get("gui_name") or "(이름 없음)"),
+                 "로봇 맵: %s" % (r.get("robot_name") or "(없음)"),
+                 "",
+                 "이름 비교: %s" % ("일치" if name_ok else "불일치"),
+                 "내용 비교: %s (4011 재다운로드 대조)"
+                 % ("일치" if content_ok else "불일치")]
+        if r.get("robot_md5"):
+            lines.append("로봇 파일 MD5(1302): %s" % r["robot_md5"])
+        if r.get("local_md5"):
+            same = r.get("local_md5") == r.get("robot_md5")
+            lines.append("로컬 파일 MD5: %s%s"
+                         % (r["local_md5"],
+                            "  (로봇 파일과 바이트 동일)" if same else ""))
+        msg = "\n".join(lines)
+        if ok:
+            QMessageBox.information(self, "Verify Map", "✅ 일치\n\n" + msg)
+        else:
+            QMessageBox.warning(self, "Verify Map", "⚠ 불일치\n\n" + msg)
+        self.statusBar().showMessage(
+            "Verify Map: %s" % ("일치" if ok else "불일치"), 8000)
 
     def _on_pose(self, _x, _y, _a, station):
         if station:
@@ -3565,7 +3573,7 @@ class MainWindow(QMainWindow):
     def _on_nav(self, status, target):
         # route highlight comes from the worker's nav_path (real robot path);
         # here just track the target label and pause-button state
-        self.map_tab.view.target = target if status == rnc.TASK_RUNNING else ""
+        self.map_tab.view.target = target if status == seer.TASK_RUNNING else ""
         self.map_tab.view.update()
         # the robot's reported task_status is the single source of truth for
         # the Pause/Resume button (avoids the manual-toggle vs poll race)
@@ -3582,7 +3590,29 @@ class MainWindow(QMainWindow):
                 "QPushButton:hover{background:#ef4444;}")
 
     def _toggle_estop(self):
-        self.estop_on = not self.estop_on
+        engaging = not self.estop_on
+        if engaging and not self.have_control:
+            # STOPPING never needs control -- but confirm, so a stray click
+            # cannot halt an operation someone else is deliberately driving.
+            if QMessageBox.question(
+                    self, "Emergency stop without control",
+                    "You do NOT hold control of this robot — someone else may "
+                    "be driving it deliberately.\n\n"
+                    "Send the EMERGENCY STOP anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No) != QMessageBox.Yes:
+                return
+        if not engaging and not self.have_control:
+            # RELEASING makes the robot movable again: only the controller may
+            self.statusBar().showMessage(
+                "cannot release the emergency stop without control — "
+                "press Seize Control first", 6000)
+            return
+        self.estop_on = engaging
+        if self.estop_on:
+            # disarm jog too: while estopped the GUI must not command any
+            # motion, so a re-pressed key cannot re-arm the jog into 2010
+            self.map_tab.jog_mode.setChecked(False)
         self.worker.request_estop(self.estop_on)
         self.btn_estop.setStyleSheet(self._estop_style(self.estop_on))
         self.btn_estop.setText("✅  RELEASE E-STOP" if self.estop_on
@@ -3593,7 +3623,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_pause(self):
         # decide from the robot's actual state, not a local flag
-        if self._task_status == rnc.TASK_SUSPENDED:
+        if self._task_status == seer.TASK_SUSPENDED:
             self.worker.request_resume()
             self.statusBar().showMessage("resume navigation sent (3002)", 3000)
         else:
@@ -3608,7 +3638,7 @@ class MainWindow(QMainWindow):
                     "pause navigation sent (3001)", 3000)
 
     def _update_pause_button(self):
-        suspended = self._task_status == rnc.TASK_SUSPENDED
+        suspended = self._task_status == seer.TASK_SUSPENDED
         self.btn_pause.setText("Resume Navigation" if suspended
                                else "Pause Navigation")
         self.btn_pause.setStyleSheet(
@@ -3645,6 +3675,22 @@ class MainWindow(QMainWindow):
             self.have_control = False
             self.btn_control.setText("Seize Control")
             self.btn_control.setStyleSheet("")
+        self._apply_control_gate()
+
+    def _apply_control_gate(self):
+        """Commanding the robot requires the control lock. The worker refuses
+        these commands regardless; disabling the buttons shows the REASON.
+        EMERGENCY STOP is never disabled -- stopping is always the safe
+        direction, and a red button that silently does nothing is worse than
+        no button. (Releasing the e-stop DOES need control; see _toggle_estop.)
+        """
+        self.map_tab.set_has_control(self.have_control)
+        self.model_tab.set_has_control(self.have_control)
+        self.btn_pause.setEnabled(self.have_control)
+        self.btn_cancel.setEnabled(self.have_control)
+        for b in (self.btn_pause, self.btn_cancel):
+            b.setToolTip("" if self.have_control
+                         else "press Seize Control first")
 
     def _on_control_status(self, c):
         """Authoritative sync from the robot's reported control lock (1060)."""
@@ -3709,8 +3755,25 @@ class MainWindow(QMainWindow):
         ev.accept()
 
 
+def install_sigint(win):
+    """Make terminal Ctrl+C close the window cleanly.
+
+    Qt's event loop blocks inside C++, and a Python signal handler only runs
+    while Python bytecode executes -- so Ctrl+C would otherwise surface as a
+    KeyboardInterrupt in whatever slot happened to be running (and never stop
+    the worker). A periodic no-op timer gives the handler a chance to run, and
+    the handler closes the window so closeEvent() stops the worker thread.
+    """
+    signal.signal(signal.SIGINT, lambda *_: win.close())
+    tick = QTimer(win)                  # parented so it lives with the window
+    tick.timeout.connect(lambda: None)  # no-op: just lets Python run
+    tick.start(200)
+    return tick
+
+
 def main(argv):
     app = QApplication(argv)
+    guard = scroll_guard.install(app)   # noqa: F841 — 참조 유지
     ip = argv[1] if len(argv) > 1 else None
     if not ip:
         ip, ok = QInputDialog.getText(None, "Robokit Control", "robot IP:")
@@ -3720,6 +3783,7 @@ def main(argv):
     win = MainWindow(ip)
     win.resize(960, 760)
     win.show()
+    install_sigint(win)
     return app.exec_()
 
 

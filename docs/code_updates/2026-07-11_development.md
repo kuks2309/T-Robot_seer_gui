@@ -7,14 +7,14 @@
 `T-Robot_seer_gui` 는 기존 T-AMR (Autonomous Mobile Robot / 자율주행 이동로봇) ROS UI 와 독립적인 PyQt5 데스크톱 애플리케이션입니다. SEER Robokit TCP/IP API (Transmission Control Protocol / Internet Protocol, Application Programming Interface) 로 로봇과 직접 통신하며, 실제 로봇 없이 검증할 수 있도록 SIL (Software-In-the-Loop / 소프트웨어 인 더 루프) 시뮬레이터를 함께 제공합니다.
 
 - 검증 근거: `references/seer/robokit-api/` 추출 API 문서
-- 테스트: `test_seer_gui.py`, `test_sil.py`, `test_robokit_client.py` (총 45개, 전부 통과)
+- 테스트: `test_seer_gui.py`, `test_sil.py`, `test_seer_client.py` (총 45개, 전부 통과)
 
 ## 구성 파일
 
 | 파일 | 역할 |
 |---|---|
-| `robokit_client.py` | `RobokitClient` — 16바이트 헤더 + JSON 본문 wire 프로토콜, 소켓 재연결 복구 |
-| `robokit_sim.py` | `SimRobot` / `SimServer` — 실제 포트 · 실제 프로토콜을 말하는 SIL 시뮬레이터 |
+| `seer_client.py` | `RobokitClient` — 16바이트 헤더 + JSON 본문 wire 프로토콜, 소켓 재연결 복구 |
+| `seer_sim.py` | `SimRobot` / `SimServer` — 실제 포트 · 실제 프로토콜을 말하는 SIL 시뮬레이터 |
 | `seer_gui.py` | PyQt5 UI 본체 (탭 5개, 지도 렌더링, 워커 스레드) |
 | `maps/Foil_A082.model.json`, `maps/260709_test.smap` | 실제 로봇에서 내려받은 모델·지도 파일 (API 1500 / 4011) |
 

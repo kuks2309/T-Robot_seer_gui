@@ -42,10 +42,12 @@ API_ROBOT_MODEL = 1500
 API_CONTROL_OWNER = 1060
 API_LOADED_MAP = 1300
 API_STATIONS = 1301
+API_MAP_MD5 = 1302
 API_LOCK = 4005
 API_UNLOCK = 4006
 API_STOP_MOTION = 2000
 API_OPEN_LOOP = 2010
+API_SWITCH_MAP = 2022
 API_UPLOAD_MAP = 4010
 API_DOWNLOAD_MAP = 4011
 API_UPLOAD_MODEL = 4200
@@ -188,6 +190,16 @@ class RobokitClient:
         """Query the loaded map name and stored map list (1300)."""
         return self.call("status", API_LOADED_MAP)
 
+    def map_md5(self, map_names):
+        """Query MD5 of stored maps (1302): {name: md5}.
+
+        Maps must exist on the robot; the md5 is of the robot's stored
+        map file, so it identifies the exact file the robot is using.
+        """
+        resp = self.call("status", API_MAP_MD5, {"map_names": map_names})
+        return {m.get("name"): m.get("md5")
+                for m in resp.get("map_info", []) or []}
+
     def laser(self):
         """Query laser point cloud (1009): {'lasers': [{beams, install_info}]}."""
         return self.call("status", API_LASER)
@@ -218,9 +230,20 @@ class RobokitClient:
         """Push a whole map (smap JSON) to the robot (4010, config port).
 
         The request body IS the entire map JSON; the robot stores it and the
-        response carries only ret_code/err_msg.
+        response carries only ret_code/err_msg. NOTE: 4010 only STORES the map;
+        it does NOT switch the active (current) map — call switch_map() after
+        it so navigation actually uses the uploaded map's stations.
         """
         return self.call("config", API_UPLOAD_MAP, smap)
+
+    def switch_map(self, map_name):
+        """Switch the robot's active/current map (2022, control port).
+
+        After parsing/validating the map, current_map updates to map_name and
+        the load status becomes 'Map Loaded Successfully'. The map must already
+        be stored on the robot (e.g. after upload_map).
+        """
+        return self.call("control", API_SWITCH_MAP, {"map_name": map_name})
 
     def open_loop(self, vx=0.0, vy=0.0, w=0.0, duration=400):
         """Open-loop (jog) motion (2010, control port).

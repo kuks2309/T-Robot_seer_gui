@@ -2,7 +2,7 @@
 """Robokit robot simulator for SIL (Software-In-the-Loop) testing.
 
 Emulates a SEER Robokit robot on the real TCP ports (19204/19205/19206 by
-default) speaking the real wire protocol, so robokit_client.py can run
+default) speaking the real wire protocol, so seer_client.py can run
 against it unmodified with IP 127.0.0.1.
 
 Simulated behaviour (time-based, not instant):
@@ -24,7 +24,13 @@ import struct
 import threading
 import time
 
-import robokit_client as rnc
+from seer_core import client as seer
+from seer_core import geometry
+
+# Robokit API error codes (appendix/003-api-error-code.md)
+ERR_LOCKED = 40020          # "Control seized by another entity"
+ERR_LOCK_REQUIRE = 40400    # "Failed to obtain control"
+ERR_LOCK_RELEASE = 40401    # "Failed to release control"
 
 DEFAULT_MAP = {
     "LM1": (0.0, 0.0),
@@ -96,11 +102,15 @@ class SimRobot:
 
     def __init__(self, stations=None, speed=0.5, reloc_time=1.5,
                  old_rbk=False, log=print, smap=None, map_name="sim_map",
-                 model=None):
+                 model=None, response_delay=0.0):
         # smap: a real SEER map JSON (e.g. loaded from a .smap file); when
         # given, it is served verbatim by 4011 and stations are derived
         # from its advancedPointList.
         # model: a real robot model JSON served verbatim by 1500.
+        # response_delay: seconds to hold each response before sending it.
+        # Widens the send/recv window so concurrency tests can show that one
+        # RobokitClient shared by several threads corrupts its serial matching.
+        self.response_delay = float(response_delay)
         self.smap = smap
         self.model = model
         self.map_name = map_name
@@ -125,11 +135,18 @@ class SimRobot:
         self.angle = 0.0
         self.at_station = first
 
-        self.reloc_status = rnc.RELOC_SUCCESS
+        self.reloc_status = seer.RELOC_SUCCESS
         self._reloc_done_at = 0.0
-        self.estop = False              # soft emergency stop active
-        self.locked = False             # control lock held
+        self.estop = False              # soft emergency stop (6004) active
+        self.physical_estop = False     # red button on the robot body (1012
+        #                                 'emergency'); tests set it to rehearse
+        #                                 "operator pressed the button"
+        self.locked = False             # control lock (4005) held
         self.owner = ""                 # control owner nick_name
+        self.owner_ip = ""              # control owner IP; the real robot
+        #                                 reports it via 1060 and rejects motion
+        #                                 from anyone else with ERR_LOCKED
+        self._peer_ip = None            # caller of the request being handled
 
         # navigation task state
         self.task_status = 0            # NONE
@@ -187,18 +204,18 @@ class SimRobot:
                 # keep current_station tracking the nearest node so a chain
                 # built by the UI starts from where the robot actually is
                 self.at_station = self._nearest_station()
-        if self.reloc_status == rnc.RELOC_RELOCING and now >= self._reloc_done_at:
-            self.reloc_status = (rnc.RELOC_COMPLETED if self.old_rbk
-                                 else rnc.RELOC_SUCCESS)
+        if self.reloc_status == seer.RELOC_RELOCING and now >= self._reloc_done_at:
+            self.reloc_status = (seer.RELOC_COMPLETED if self.old_rbk
+                                 else seer.RELOC_SUCCESS)
             self.log("[sim] relocation done -> reloc_status=%d" % self.reloc_status)
         # holding at a node for its post-arrival dwell (3066 duration)
-        if self.task_status == rnc.TASK_RUNNING and self._dwell_until is not None:
+        if self.task_status == seer.TASK_RUNNING and self._dwell_until is not None:
             if now < self._dwell_until:
                 return
             self._dwell_until = None
             self._continue_after_arrival(now)
             return
-        if self.task_status == rnc.TASK_RUNNING and self._seg and now >= self._seg[5]:
+        if self.task_status == seer.TASK_RUNNING and self._seg and now >= self._seg[5]:
             self.x, self.y = self._seg[2], self._seg[3]
             self._seg = None
             if self._route:
@@ -212,48 +229,71 @@ class SimRobot:
 
     # -- API handlers ------------------------------------------------------
 
-    def handle(self, api_no, data):
+    def _motion_denied(self):
+        """Reason to refuse a motion command, or None to allow it.
+
+        Mirrors the real robot: a soft e-stop (6004), the physical button
+        (1012 'emergency'), or the control lock held by someone else all
+        refuse motion. peer_ip is None when handle() is called directly (no
+        socket), which leaves the lock unenforced so older tests still pass.
+        """
+        if self.estop or self.physical_estop:
+            return {"ret_code": 0, "err_msg": "emergency stop active",
+                    "_estop": True}
+        if (self.locked and self.owner_ip and self._peer_ip
+                and self.owner_ip != self._peer_ip):
+            self.log("[sim] motion rejected: control held by '%s' (%s)"
+                     % (self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCKED,
+                    "err_msg": "Control seized by another entity"}
+        return None
+
+    def handle(self, api_no, data, peer_ip=None):
         with self.lock:
+            self._peer_ip = peer_ip
             self._tick()
             fn = {
-                rnc.API_RELOC: self._h_reloc,
-                rnc.API_CONFIRM_LOC: self._h_confirm,
-                rnc.API_GOTARGET: self._h_gotarget,
-                rnc.API_GOTARGETLIST: self._h_gotargetlist,
+                seer.API_RELOC: self._h_reloc,
+                seer.API_CONFIRM_LOC: self._h_confirm,
+                seer.API_GOTARGET: self._h_gotarget,
+                seer.API_GOTARGETLIST: self._h_gotargetlist,
                 3001: self._h_pause,
                 3002: self._h_resume,
                 3003: self._h_cancel,
                 1004: self._h_loc,
+                1100: self._h_all1,
+                1302: self._h_map_md5,
                 1005: self._h_speed,
-                rnc.API_LASER: self._h_laser,
-                rnc.API_BATTERY: self._h_battery,
-                rnc.API_STATIONS: self._h_stations,
-                rnc.API_ROBOT_INFO: self._h_robot_info,
-                rnc.API_ROBOT_MODEL: self._h_robot_model,
-                rnc.API_UPLOAD_MODEL: self._h_upload_model,
-                rnc.API_LOADED_MAP: self._h_loaded_map,
-                rnc.API_DOWNLOAD_MAP: self._h_download_map,
-                rnc.API_UPLOAD_MAP: self._h_upload_map,
-                rnc.API_OPEN_LOOP: self._h_motion,
-                rnc.API_STOP_MOTION: self._h_stop_motion,
-                rnc.API_SLAM_START: self._h_slam_start,
-                rnc.API_SLAM_END: self._h_slam_end,
-                rnc.API_SLAM_STATUS: self._h_slam_status,
+                seer.API_LASER: self._h_laser,
+                seer.API_BATTERY: self._h_battery,
+                seer.API_STATIONS: self._h_stations,
+                seer.API_ROBOT_INFO: self._h_robot_info,
+                seer.API_ROBOT_MODEL: self._h_robot_model,
+                seer.API_UPLOAD_MODEL: self._h_upload_model,
+                seer.API_LOADED_MAP: self._h_loaded_map,
+                seer.API_DOWNLOAD_MAP: self._h_download_map,
+                seer.API_UPLOAD_MAP: self._h_upload_map,
+                seer.API_SWITCH_MAP: self._h_switch_map,
+                seer.API_OPEN_LOOP: self._h_motion,
+                seer.API_STOP_MOTION: self._h_stop_motion,
+                seer.API_SLAM_START: self._h_slam_start,
+                seer.API_SLAM_END: self._h_slam_end,
+                seer.API_SLAM_STATUS: self._h_slam_status,
                 1050: self._h_alarm,
-                rnc.API_SOFT_ESTOP: self._h_soft_estop,
-                rnc.API_NAV_STATUS: self._h_nav_status,
-                rnc.API_RELOC_STATUS: self._h_reloc_status,
-                rnc.API_ESTOP_STATUS: self._h_estop_status,
-                rnc.API_LOCK: self._h_lock,
-                rnc.API_UNLOCK: self._h_unlock,
-                rnc.API_CONTROL_OWNER: self._h_control_owner,
+                seer.API_SOFT_ESTOP: self._h_soft_estop,
+                seer.API_NAV_STATUS: self._h_nav_status,
+                seer.API_RELOC_STATUS: self._h_reloc_status,
+                seer.API_ESTOP_STATUS: self._h_estop_status,
+                seer.API_LOCK: self._h_lock,
+                seer.API_UNLOCK: self._h_unlock,
+                seer.API_CONTROL_OWNER: self._h_control_owner,
             }.get(api_no)
             if fn is None:
                 return {"ret_code": 1, "err_msg": "unsupported API %d" % api_no}
             return fn(data or {})
 
     def _h_reloc(self, data):
-        self.reloc_status = rnc.RELOC_RELOCING
+        self.reloc_status = seer.RELOC_RELOCING
         self._reloc_done_at = time.monotonic() + self.reloc_time
         if "x" in data and "y" in data:
             self.x, self.y = data["x"], data["y"]
@@ -262,8 +302,8 @@ class SimRobot:
         return {"ret_code": 0}
 
     def _h_confirm(self, _):
-        if self.reloc_status == rnc.RELOC_COMPLETED:
-            self.reloc_status = rnc.RELOC_SUCCESS
+        if self.reloc_status == seer.RELOC_COMPLETED:
+            self.reloc_status = seer.RELOC_SUCCESS
             self.log("[sim] location confirmed (2003)")
         return {"ret_code": 0}
 
@@ -277,7 +317,7 @@ class SimRobot:
         if self._route:
             self._start_leg(self._route[0])
         else:
-            self.task_status = rnc.TASK_COMPLETED
+            self.task_status = seer.TASK_COMPLETED
             self.log("[sim] arrived at %s" % self.target)
 
     def _start_leg(self, station):
@@ -292,13 +332,13 @@ class SimRobot:
         self.estop = bool(data.get("status"))
         if self.estop:
             # halt immediately, like a real e-stop
-            if self.task_status in (rnc.TASK_RUNNING, rnc.TASK_SUSPENDED):
+            if self.task_status in (seer.TASK_RUNNING, seer.TASK_SUSPENDED):
                 self.x, self.y = self._pos_now()
                 self._seg = None
                 self._route = []
                 self._dwell = {}
                 self._dwell_until = None
-                self.task_status = rnc.TASK_CANCELED
+                self.task_status = seer.TASK_CANCELED
             self.log("[sim] EMERGENCY STOP active")
         else:
             self.log("[sim] emergency stop released")
@@ -306,16 +346,17 @@ class SimRobot:
 
     def _h_motion(self, data):
         """Open-loop jog (2010): set a duration-bounded velocity, cancel nav."""
-        if self.estop:
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            return {k: v for k, v in denied.items() if k != "_estop"}
         # issuing open-loop motion cancels any running navigation task
-        if self.task_status in (rnc.TASK_RUNNING, rnc.TASK_SUSPENDED):
+        if self.task_status in (seer.TASK_RUNNING, seer.TASK_SUSPENDED):
             self.x, self.y = self._pos_now()
             self._seg = None
             self._route = []
             self._dwell = {}
             self._dwell_until = None
-            self.task_status = rnc.TASK_CANCELED
+            self.task_status = seer.TASK_CANCELED
         vx = float(data.get("vx", 0.0))
         vy = float(data.get("vy", 0.0))
         w = float(data.get("w", 0.0))
@@ -366,10 +407,12 @@ class SimRobot:
         return resp
 
     def _h_gotarget(self, data):
-        if self.estop:
-            self.task_status = rnc.TASK_FAILED
-            self.log("[sim] goto rejected: emergency stop active")
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            if denied.pop("_estop", False):
+                self.task_status = seer.TASK_FAILED
+                self.log("[sim] goto rejected: emergency stop active")
+            return denied
         if "freeGo" in data:
             # free navigation: drive straight to a world coordinate, ignoring
             # the path graph (3051 freeGo body)
@@ -385,12 +428,12 @@ class SimRobot:
             self.target = None
             self._dwell = {}
             self._dwell_until = None
-            self.task_status = rnc.TASK_RUNNING
+            self.task_status = seer.TASK_RUNNING
             self.log("[sim] freeGo -> (%.2f, %.2f)" % (x1, y1))
             return {"ret_code": 0}
         target = data.get("id")
         if target not in self.stations:
-            self.task_status = rnc.TASK_FAILED
+            self.task_status = seer.TASK_FAILED
             self.target = target
             self.log("[sim] unknown station '%s' -> FAILED" % target)
             return {"ret_code": 0}
@@ -400,7 +443,7 @@ class SimRobot:
         start = self._nearest_station()
         route = shortest_path(self.graph, start, target)
         if route is None:
-            self.task_status = rnc.TASK_FAILED
+            self.task_status = seer.TASK_FAILED
             self.target = target
             self.log("[sim] no path %s -> %s -> FAILED" % (start, target))
             return {"ret_code": 0}
@@ -414,7 +457,7 @@ class SimRobot:
             self._route = route[1:] if len(route) > 1 else [target]
         else:
             self._route = list(route)
-        self.task_status = rnc.TASK_RUNNING
+        self.task_status = seer.TASK_RUNNING
         self._dwell = {}
         self._dwell_until = None
         self._start_leg(self._route[0])
@@ -424,10 +467,12 @@ class SimRobot:
 
     def _h_gotargetlist(self, data):
         """Designated path (3066): walk the given nodes in order, no re-plan."""
-        if self.estop:
-            self.task_status = rnc.TASK_FAILED
-            self.log("[sim] task chain rejected: emergency stop active")
-            return {"ret_code": 0}
+        denied = self._motion_denied()
+        if denied is not None:
+            if denied.pop("_estop", False):
+                self.task_status = seer.TASK_FAILED
+                self.log("[sim] task chain rejected: emergency stop active")
+            return denied
         lst = data.get("move_task_list", [])
         seq = []
         for seg in lst:
@@ -447,19 +492,19 @@ class SimRobot:
                 self.target = seq[0]
                 self._route = []
                 self._dwell = {}
-                self.task_status = rnc.TASK_RUNNING
+                self.task_status = seer.TASK_RUNNING
                 self._dwell_until = time.monotonic() + total
                 self.log("[sim] in-place dwell %.1fs at %s" % (total, seq[0]))
             return {"ret_code": 0}
         for a, b in zip(seq, seq[1:]):
             if a not in self.stations or b not in self.stations:
-                self.task_status = rnc.TASK_FAILED
+                self.task_status = seer.TASK_FAILED
                 self.target = b
                 self.log("[sim] designated path unknown node %s/%s -> FAILED"
                          % (a, b))
                 return {"ret_code": 0}
             if b not in self.graph.get(a, []):
-                self.task_status = rnc.TASK_FAILED
+                self.task_status = seer.TASK_FAILED
                 self.target = b
                 self.log("[sim] designated path jump %s->%s not connected "
                          "-> FAILED" % (a, b))
@@ -485,7 +530,7 @@ class SimRobot:
             self._route = seq[1:]
         else:
             self._route = list(seq)
-        self.task_status = rnc.TASK_RUNNING
+        self.task_status = seer.TASK_RUNNING
         self._dwell_until = None
         # a wait scheduled at the start node holds before the first leg begins
         start_dwell = self._dwell.pop(seq[0], 0.0)
@@ -499,44 +544,53 @@ class SimRobot:
         return {"ret_code": 0}
 
     def _h_pause(self, _):
-        if self.task_status == rnc.TASK_RUNNING and self._seg:
+        if self.task_status == seer.TASK_RUNNING and self._seg:
             self._paused_left = self._seg[5] - time.monotonic()
             self.x, self.y = self._pos_now()
             self._seg = None
-            self.task_status = rnc.TASK_SUSPENDED
+            self.task_status = seer.TASK_SUSPENDED
             self.log("[sim] paused")
         return {"ret_code": 0}
 
     def _h_resume(self, _):
-        if self.task_status == rnc.TASK_SUSPENDED and self._paused_left is not None:
+        if self.task_status == seer.TASK_SUSPENDED and self._paused_left is not None:
             # resume toward the current waypoint (not the final goal)
             leg = self._route[0] if self._route else self.target
             x1, y1 = self.stations[leg]
             t0 = time.monotonic()
             self._seg = (self.x, self.y, x1, y1, t0, t0 + self._paused_left)
             self._paused_left = None
-            self.task_status = rnc.TASK_RUNNING
+            self.task_status = seer.TASK_RUNNING
             self.log("[sim] resumed")
         return {"ret_code": 0}
 
     def _h_cancel(self, _):
-        if self.task_status in (rnc.TASK_RUNNING, rnc.TASK_SUSPENDED):
+        if self.task_status in (seer.TASK_RUNNING, seer.TASK_SUSPENDED):
             self.x, self.y = self._pos_now()
             self._seg = None
             self._route = []
             self._dwell = {}
             self._dwell_until = None
-            self.task_status = rnc.TASK_CANCELED
+            self.task_status = seer.TASK_CANCELED
             self.log("[sim] canceled")
         return {"ret_code": 0}
 
     def _h_loc(self, _):
         x, y = self._pos_now()
         # localization confidence: high when relocated, low while (re)locating
-        conf = 0.98 if self.reloc_status in (rnc.RELOC_SUCCESS,
-                                             rnc.RELOC_COMPLETED) else 0.35
+        conf = 0.98 if self.reloc_status in (seer.RELOC_SUCCESS,
+                                             seer.RELOC_COMPLETED) else 0.35
         return {"x": x, "y": y, "angle": self.angle, "confidence": conf,
                 "current_station": self.at_station, "ret_code": 0}
+
+    def _h_all1(self, data):
+        # batch status (1100): pose(1004) + laser(1009) in one snapshot,
+        # like a real robot — locverify's recorder prefers this so the
+        # pose and scan cannot drift apart between two requests.
+        resp = dict(self._h_loc(None))
+        if (data or {}).get("return_laser", True):
+            resp.update(self._h_laser(None))
+        return resp
 
     def _h_battery(self, _):
         return {"battery_level": 0.87, "battery_temp": 30.0,
@@ -581,6 +635,20 @@ class SimRobot:
         return {"current_map": self.map_name, "maps": [self.map_name],
                 "ret_code": 0}
 
+    def _h_map_md5(self, data):
+        # map MD5 (1302): fingerprint of the stored map "file". The sim has
+        # no file, so hash the canonical JSON of what 4011 would serve —
+        # consistent with a re-download, which is what Verify Map compares.
+        import hashlib
+        out = []
+        for name in (data or {}).get("map_names", []):
+            if name != self.map_name:
+                return {"ret_code": 1, "err_msg": "no such map: %s" % name}
+            body = json.dumps(self._h_download_map({"map_name": name}),
+                              sort_keys=True).encode()
+            out.append({"name": name, "md5": hashlib.md5(body).hexdigest()})
+        return {"map_info": out, "ret_code": 0}
+
     def _h_upload_map(self, data):
         """Push map (4010): store the whole smap and re-derive routing so a
         later download (4011)/stations (1301) reflects the pushed map."""
@@ -597,6 +665,16 @@ class SimRobot:
                                    for a in self.stations}
         self.log("[sim] map pushed and stored (4010): %s (%d stations)"
                  % (self.map_name, len(self.stations)))
+        return {"ret_code": 0}
+
+    def _h_switch_map(self, data):
+        """Switch active map (2022). The sim's stored map IS its active map, so
+        this succeeds if the requested name matches the stored one."""
+        name = data.get("map_name")
+        if name and name != self.map_name:
+            return {"ret_code": 1,
+                    "err_msg": "no such map: %s" % name}
+        self.log("[sim] active map switched (2022): %s" % self.map_name)
         return {"ret_code": 0}
 
     def _h_download_map(self, data):
@@ -641,7 +719,7 @@ class SimRobot:
         }
 
     def _h_speed(self, _):
-        moving = self.task_status == rnc.TASK_RUNNING
+        moving = self.task_status == seer.TASK_RUNNING
         return {"vx": self.speed if moving else 0.0, "vy": 0.0, "w": 0.0,
                 "ret_code": 0}
 
@@ -650,11 +728,17 @@ class SimRobot:
         # colour split, like a real robot.
         beams = [{"angle": a, "dist": 2.0, "valid": True}
                  for a in range(-130, 131, 5)]
-        return {"lasers": [
+        lasers = [
             {"beams": beams,
              "install_info": {"x": 0.4, "y": -0.25, "yaw": -45.0}},
             {"beams": beams,
-             "install_info": {"x": -0.4, "y": 0.25, "yaw": 135.0}}],
+             "install_info": {"x": -0.4, "y": 0.25, "yaw": 135.0}}]
+        # real robots also return laser_beams: the same scan as [[x, y], ...]
+        # world coordinates (used by locverify's recorder); mirror that
+        x, y = self._pos_now()
+        pts = geometry.laser_world_points((x, y, self.angle), lasers)
+        return {"lasers": lasers,
+                "laser_beams": [[px, py] for px, py, _i in pts],
                 "ret_code": 0}
 
     def _h_nav_status(self, _):
@@ -670,26 +754,50 @@ class SimRobot:
         return {"reloc_status": self.reloc_status, "ret_code": 0}
 
     def _h_estop_status(self, _):
-        # sim has no physical e-stop button; only the soft one (6004)
-        return {"emergency": False, "driver_emc": self.estop,
-                "electric": not self.estop, "soft_emc": self.estop,
+        # 'emergency' is the red button on the robot body, distinct from the
+        # soft stop set over the wire by 6004 ('soft_emc'). Only the physical
+        # one is a safety-rated stop; tests drive it via robot.physical_estop.
+        halted = self.estop or self.physical_estop
+        return {"emergency": self.physical_estop, "driver_emc": halted,
+                "electric": not halted, "soft_emc": self.estop,
                 "ret_code": 0}
 
     def _h_lock(self, data):
+        """Preempt control (4005), conservatively: an existing owner is not
+        evicted. The real robot may well preempt silently -- but a bridge
+        written against a refusal survives either behaviour, and one written
+        against silent preemption does not.
+        """
+        nick = data.get("nick_name", "")
+        if self.locked and self.owner_ip and self._peer_ip \
+                and self.owner_ip != self._peer_ip:
+            self.log("[sim] seize by '%s' refused: held by '%s' (%s)"
+                     % (nick, self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCK_REQUIRE,
+                    "err_msg": "Failed to obtain control"}
         self.locked = True
-        self.owner = data.get("nick_name", "")
+        self.owner = nick
+        self.owner_ip = self._peer_ip or ""
         self.log("[sim] control seized by '%s'" % self.owner)
         return {"ret_code": 0}
 
     def _h_unlock(self, _):
+        """Release control (4006): only the holder may release its own lock."""
+        if self.locked and self.owner_ip and self._peer_ip \
+                and self.owner_ip != self._peer_ip:
+            self.log("[sim] release refused: held by '%s' (%s)"
+                     % (self.owner, self.owner_ip))
+            return {"ret_code": ERR_LOCK_RELEASE,
+                    "err_msg": "Failed to release control"}
         self.log("[sim] control released by '%s'" % self.owner)
         self.locked = False
         self.owner = ""
+        self.owner_ip = ""
         return {"ret_code": 0}
 
     def _h_control_owner(self, _):
         return {"locked": self.locked, "nick_name": self.owner,
-                "ip": "127.0.0.1" if self.locked else "",
+                "ip": self.owner_ip if self.locked else "",
                 "type": 0xDD if self.locked else 0, "ret_code": 0}
 
 
@@ -699,11 +807,11 @@ class SimServer:
     def __init__(self, robot, host="127.0.0.1", ports=None):
         self.robot = robot
         self.host = host
-        self.ports = ports or {"status": rnc.PORT_STATUS,
-                               "control": rnc.PORT_CONTROL,
-                               "nav": rnc.PORT_NAV,
-                               "config": rnc.PORT_CONFIG,
-                               "other": rnc.PORT_OTHER}
+        self.ports = ports or {"status": seer.PORT_STATUS,
+                               "control": seer.PORT_CONTROL,
+                               "nav": seer.PORT_NAV,
+                               "config": seer.PORT_CONFIG,
+                               "other": seer.PORT_OTHER}
         self._servers = []
         self.bound = {}
 
@@ -729,24 +837,34 @@ class SimServer:
                              daemon=True).start()
 
     def _serve_conn(self, conn):
+        try:
+            peer_ip = conn.getpeername()[0]
+        except OSError:
+            peer_ip = None
         with conn:
             while True:
-                head = self._recv_exact(conn, rnc.HEADER_LEN)
+                head = self._recv_exact(conn, seer.HEADER_LEN)
                 if head is None:
                     return
                 sync, _ver, serial, length, api_no = struct.unpack(
-                    rnc.HEADER_FMT, head)[:5]
-                if sync != rnc.SYNC:
+                    seer.HEADER_FMT, head)[:5]
+                if sync != seer.SYNC:
                     return  # per wiki: bad header -> disconnect silently
                 body = self._recv_exact(conn, length) if length else b""
                 try:
                     data = json.loads(body) if body else None
                 except ValueError:
                     data = None
-                resp = json.dumps(self.robot.handle(api_no, data)).encode()
-                conn.sendall(struct.pack(
-                    rnc.HEADER_FMT, rnc.SYNC, rnc.VERSION, serial,
-                    len(resp), api_no + 10000, b"\x00" * 6) + resp)
+                resp = json.dumps(
+                    self.robot.handle(api_no, data, peer_ip)).encode()
+                if self.robot.response_delay:
+                    time.sleep(self.robot.response_delay)
+                try:
+                    conn.sendall(struct.pack(
+                        seer.HEADER_FMT, seer.SYNC, seer.VERSION, serial,
+                        len(resp), api_no + 10000, b"\x00" * 6) + resp)
+                except OSError:
+                    return      # client hung up while we held the reply
 
     @staticmethod
     def _recv_exact(conn, n):
@@ -801,7 +919,7 @@ def main():
           "ports 19204/19205/19206/19207/19210")
     print("[sim] stations: %s" % ", ".join(
         "%s(%.1f,%.1f)" % (k, x, y) for k, (x, y) in robot.stations.items()))
-    print("[sim] run:  python3 robokit_client.py 127.0.0.1")
+    print("[sim] run:  python3 seer_client.py 127.0.0.1")
     try:
         while True:
             time.sleep(1)

@@ -24,10 +24,10 @@ python3 seer_gui.py
 
 ```bash
 # 기본 실행
-python3 robokit_sim.py
+python3 seer_sim.py
 
 # 실제 SEER .smap 지도를 4011 로 서빙, 실제 모델 JSON 을 1500 으로 서빙
-python3 robokit_sim.py --smap maps/260709_test.smap --model maps/Foil_A082.model.json
+python3 seer_sim.py --smap maps/260709_test.smap --model maps/Foil_A082.model.json
 ```
 
 시뮬레이터를 띄운 뒤 다른 터미널에서 UI 를 localhost 로 연결합니다.
@@ -50,5 +50,5 @@ python3 seer_gui.py 127.0.0.1
 ## 테스트
 
 ```bash
-python3 -m pytest test_seer_gui.py test_sil.py test_robokit_client.py -q
+python3 -m pytest test_seer_gui.py test_sil.py test_seer_client.py -q
 ```
