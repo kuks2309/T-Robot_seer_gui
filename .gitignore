@@ -16,6 +16,9 @@ edited.smap
 # saved logs (keep the folder, ignore its contents)
 log/*
 !log/.gitkeep
+# 예외: 2026-07-23~24 CAN 버스 장애 보고서의 근거 원본 로그
+!log/anomaly_20260723.log
+!log/anomaly_20260724.log
 .omc/
 
 # local-only map/model fixtures (real robot data — never commit)
