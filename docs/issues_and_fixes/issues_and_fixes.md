@@ -4,6 +4,62 @@
 
 ---
 
+## 2026-07-24
+
+### [Fix] seer_sim 기동 실패 `OSError: [Errno 98] Address already in use` — 이전 세션 잔존 시뮬레이터의 포트 점유
+
+- **문제**: `python3 seer_sim.py --smap maps/20260722_133445.smap` 기동 시
+  `SimServer.start()` 의 `srv.bind()` 에서 Errno 98 로 즉사
+  (`seer_sim.py:912`).
+- **원인**: 코드 버그 아님. 이전 Claude 세션이
+  `~/Downloads/AMR_seer_stack/T-Robot_seer_gui2/` 에서 띄운 구
+  `seer_sim.py`(PID 870303)가 Robokit 포트 19204~19210 을 계속 점유.
+  같은 세션의 부속 프로세스(seer_web_bridge 서버, vite dev 서버)도 잔존.
+  시뮬레이터 포트는 고정이며 CLI 에 포트 변경 옵션이 없다.
+- **해결**: 사용자 승인(전부 종료) 후 구 스택 5개 프로세스(sim·bash
+  래퍼·web bridge 부모/자식·vite/esbuild) kill → `ss -tln` 으로
+  19204~19210 전부 해제 확인. 이후 재실행하면 정상 기동.
+- **재발 방지 메모**: 세션 종료 시 background 로 띄운 sim/bridge 는 남을
+  수 있다. 기동 전 점유 확인: `pgrep -af seer_sim` /
+  `ss -tln | grep 192`.
+- **상태**: 해결(2026-07-24). 코드 변경 없음(환경 정리).
+
+### [Diagnosis] 실로봇 CAN 버스 간헐 단절 — 모터 응답 타임아웃·odo 데이터 유실 (하드웨어)
+
+- **문제**: 밤샘 감시(anomaly watchdog, 폴링 모드)에서 로봇 자체 알람이
+  대량 검출됨. `log/anomaly_20260723.log`(1,431건)·
+  `log/anomaly_20260724.log`(1,873건), 23:00~01:00 집중(23시 717·00시
+  871·01시 61건), 02시 이후에는 monitor gap 몇 건 외 조용.
+- **검출된 알람 체인** (로봇 발행, 1050):
+  1. `54022` CAN1 에러 — "Acknowledgement error, **check CAN router**"
+     (151회), "Bit Recessive error"(101회), "Bit Dominant error"(89회)
+     — CAN 물리 계층 에러
+  2. `52111` "Motor[1][2] / Motor[1][2][3][4] response timeout"
+     (164회 발생) — 걷기 모터(FrontWalk/RearWalk) 또는 **4개 모터 동시**
+     타임아웃
+  3. `52106` "odo data lost" (210회 발생/해제 반복) — 모터 타임아웃
+     ~120ms 뒤 발생 (00:00:38.942 → 00:00:39.061 예시)
+- **핵심 정황 증거**:
+  - `is_stop: True`, 속도 0 — **정지 상태에서 발생**, 주행 부하와 무관
+  - 4개 모터 동시 타임아웃 다수 — 개별 모터/케이블이 아니라 **CAN1 버스
+    전체(라우터·종단저항·배선·노이즈)** 문제
+  - `controller_temp` 62.0~62.3°C 지속
+  - 1040 `err` 플래그는 계속 False, confidence 0.92 유지 — 짧은 단절 후
+    자동 복구가 반복되는 간헐 장애
+- **판단**: 소프트웨어(GUI) 문제 아님. TONGY 휠 드라이버 CAN 통신의
+  하드웨어성 간헐 단절. 알람 원문의 "check CAN router" 권고와 Bit
+  에러 패턴상 종단저항/배선 접촉/노이즈 계열 유력. 23~01시 집중 원인은
+  미확인(당시 로봇 활동 여부 확인 필요).
+- **후속**: ① CAN 배선·커넥터·종단저항 점검(벤더 트러블슈팅 절차),
+  ② 재현 시 push 모드(19301)로 loc_state·driver_emc 포함 재수집,
+  ③ 23~01시 활동 이력 대조.
+- **상태**: 진단 완료 — 하드웨어 점검 대기. GUI 감시 체계는 의도대로
+  동작 확인(발생·해제 시각 + 전후 4줄 기록).
+- **상세 보고서**: [2026-07-24_can-bus-error-report.md](2026-07-24_can-bus-error-report.md)
+  (두 파일 합산 집계·오류 연쇄·권고 조치)
+
+---
+
 ## 2026-07-13
 
 ### [Fix] 비상정지(E-STOP)가 조그를 해제하지 않아 6004 직후에도 2010 재전송
